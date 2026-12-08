@@ -25,6 +25,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = ["e2e: end-to-end CLI tests against a local fake robot server"]
 
 [tool.coverage.run]
 branch = true
