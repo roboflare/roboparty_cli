@@ -78,13 +78,13 @@
 
 这是权威 `roboparty.v1` 契约之上的薄客户端：`cli.py` 解析命令，`commands.py` 承载行为，`session.py` 管理所有权与生命周期，`transport.py` + `protocol.py` 负责分帧。
 
-### Tech stack
+### 技术栈
 
 ![roboparty_cli architecture](./arch_cn.png)
 
 图中展示了客户端分层：控制台、命令表面、会话所有权、传输/协议分帧以及鉴权/配置；`roboparty_rp_server` 是唯一的控制端点。
 
-### Data flow
+### 数据流
 
 一条命令依次经过 pin 校验、WSS 连接、租约获取、带帧控制与遥测；`Session` 是所有权与新鲜度的唯一事实来源。
 

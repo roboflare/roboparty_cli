@@ -58,7 +58,7 @@
 
 `roboparty` gives every operator the same control shape — authenticate, acquire a lease, send framed input, read telemetry, then release — while the transport layer decides whether frames are JSON or protobuf:
 
-- 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` frames with subprotocol `roboparty.v2.proto` (lease and heartbeat stay JSON text frames on both).
+- 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` binary frames with subprotocol `roboparty.v2.proto` (lease and heartbeat stay JSON text frames on both).
 - 🔏 **Fail-closed security** — Bearer token in headers only, mandatory TLS SPKI pin for remote hosts, hostname verification always on, no trust-all fallback.
 - 🔗 **Pairing & app keys** — `pair --uri` registers a local EC P-256 key from the robot's signed QR code, then every command exchanges it for a JWT via challenge-response; the private key lives in a `0600` file and no token is ever written to disk.
 - 🎮 **Shared session** — one-shot commands and the TUI share `Session`: lease ownership, background heartbeat (`1s`), input refresh (`20Hz`) and a telemetry buffer.
@@ -407,7 +407,7 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 
 | Command | Effect |
 |---|---|
-| `scripts/dev_run.sh --mock --port 9000` | Start the bundled mock rp_server for offline checks; it pushes sample telemetry and accepts text frames on both `/ws-json` and `/ws`. |
+| `scripts/dev_run.sh --mock --port 9000` | Start the bundled mock rp_server for offline checks; it pushes sample telemetry and only accepts text frames on both `/ws-json` and `/ws`. |
 | `roboparty health && roboparty identity` | Verify HTTP discovery and TLS pin resolution. |
 | `TERM=xterm-256color roboparty` | Manually exercise TUI history, jog, estop and lease release. |
 | `roboparty --transport proto policy start --name walk` | Verify protobuf-only commands when the wheel is installed. |
