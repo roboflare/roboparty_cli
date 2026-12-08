@@ -124,6 +124,23 @@ def test_connect_uses_headers_subprotocol_and_reuses_socket(monkeypatch):
     client.close()
 
 
+def test_connect_honours_an_explicit_header_override(monkeypatch):
+    """headers={} is the anonymous handshake the challenge login needs."""
+    captured = {}
+    patch_connect(monkeypatch, FakeManager(FakeSocket()), captured)
+    monkeypatch.setattr(transport_module.auth, "verify_identity", lambda *args: None)
+
+    anonymous = Transport(local_config(), headers={})
+    anonymous.connect()
+    assert captured["kwargs"]["additional_headers"] == {}
+    anonymous.close()
+
+    extra = Transport(local_config(), headers={"X-Trace": "1"})
+    extra.connect()
+    assert captured["kwargs"]["additional_headers"] == {"X-Trace": "1"}
+    extra.close()
+
+
 def test_connect_propagates_identity_errors_and_wraps_failures(monkeypatch):
     manager = FakeManager(FakeSocket())
 

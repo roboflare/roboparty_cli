@@ -26,6 +26,7 @@
 **CLI & deploy**
 
 - [🧰 Command line](#-command-line)
+- [🔗 Pairing](#-pairing)
 - [🎮 Interactive mode](#-interactive-mode)
 - [🛳 Deployment](#-deployment)
 - [🔨 Development](#-development)
@@ -59,6 +60,7 @@
 
 - 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` frames with subprotocol `roboparty.v2.proto` (lease and heartbeat stay JSON text frames on both).
 - 🔏 **Fail-closed security** — Bearer token in headers only, mandatory TLS SPKI pin for remote hosts, hostname verification always on, no trust-all fallback.
+- 🔗 **Pairing & app keys** — `pair --uri` registers a local EC P-256 key from the robot's signed QR code, then every command exchanges it for a JWT via challenge-response; the private key lives in a `0600` file and no token is ever written to disk.
 - 🎮 **Shared session** — one-shot commands and the TUI share `Session`: lease ownership, background heartbeat (`1s`), input refresh (`20Hz`) and a telemetry buffer.
 - 🛑 **Explicit stop semantics** — `estop` latches a software stop; `estop-clear` clears it (the TUI reacquires control, one-shot commands must run `lease acquire` again). `move stop` is never gated on the lease. `reset` is admin-only and is *not* an emergency stop.
 - 📦 **Board SDK wrappers** — `board motors|imu|motion|set-zero` call upstream `roboparty_example` scripts under `/opt/roboparty/sample`; hardware drivers are never reimplemented.
@@ -105,7 +107,9 @@ The flow is fail-closed: identity pin verification precedes WSS connection, and 
 | **`session.py`** | Persistent connection, lease state machine, heartbeat, jog loop and telemetry buffer. |
 | **`transport.py`** | Synchronous WebSocket client with a header keyword shim for `websockets` 10.x / 11+. |
 | **`protocol.py`** | JSON packet builders, protobuf `Envelope` builders, decoding and error mapping. |
-| **`auth.py`** | `GET /identity` pin verification, SSL context construction and Bearer header assembly. |
+| **`auth.py`** | `GET /identity` pin verification, SSL context construction, Bearer headers and the automatic token upgrade. |
+| **`pairing.py`** | Pairing URI parsing, Ed25519 device-signature check, EC P-256 app keys, `/pair/register` and the credential store. |
+| **`app_auth.py`** | `/ws-json` challenge-response login that exchanges the paired app key for a JWT. |
 | **`config.py`** | CLI/environment precedence, loopback detection and WebSocket URL construction. |
 | **`errors.py`** | Exit-code-bearing error types and `CONTROL_BUSY` / `CONTROL_STOPPED` mapping. |
 | **`tui.py`** | curses UI: status bar, command log, telemetry panel, line editor and jog hotkeys. |
@@ -194,11 +198,47 @@ roboparty board motors
 roboparty board imu
 roboparty board motion --motion_file walk.npz --config_file robot.yaml --speed 0.5
 roboparty board set-zero
+
+# Pairing (see the Pairing section)
+roboparty --host 192.168.1.20 pair --uri 'roboparty://pair?data=...'
+roboparty --host 192.168.1.20 pair --forget
 ```
 
 > `policy` and `reset` are exposed only on binary `/ws`; they require `--transport proto`. `reset` additionally requires `admin` scope and clears motor errors — it is not an emergency stop.
 >
 > `button` accepts 17 names, but the JSON gateway maps only 12 (`a`, `b`, `x`, `y`, `lb`, `rb`, `ltb`, `rtb`, `du`, `dd`, `dl`, `dr`). `ls`, `rs`, `start`, `select` and `mode` exist only on the protobuf path; on `--transport json` they fail fast with exit `7` instead of being dropped silently.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🔗 Pairing
+
+`roboparty` can register itself with a robot and authenticate with an app key instead of a service token. The URI comes from the robot's QR code (or the localhost-only `POST /pair/code`) and is signed with the robot's Ed25519 device key, so a stale or edited QR code is rejected before anything is registered.
+
+```bash
+# 1. read the one-shot URI on the robot itself (localhost-only endpoint)
+curl -sX POST http://127.0.0.1:9000/pair/code | jq -r .uri
+
+# 2. register this machine and run a challenge-response self-check
+roboparty --host 192.168.1.20 pair --uri 'roboparty://pair?data=...'
+
+# 3. no token needed afterwards: the CLI exchanges its app key for a JWT
+roboparty --host 192.168.1.20 health
+roboparty --host 192.168.1.20 --transport proto lease acquire
+
+# 4. re-pair with a new code, or remove the local key
+roboparty --host 192.168.1.20 pair --uri '<new URI>' --force
+roboparty --host 192.168.1.20 pair --forget
+```
+
+- The app private key (EC P-256) is stored in `~/.config/roboparty/paired.json` with mode `0600`, one entry per `host:port`; `--pair-file` / `ROBOPARTY_PAIR_FILE` move it elsewhere. It is the only credential the CLI writes to disk — JWTs are never persisted.
+- `pair` verifies the TLS pin carried by the URI before the 6-digit code is sent, and refuses URIs that are expired, forged, or issued without TLS. The app public key is DER SPKI base64, and `appKeyId` is `sha256(DER)[:16]`.
+- Token precedence is unchanged: `--token` > `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` > paired app key. Any command that needs credentials logs in automatically and reuses the JWT for the rest of the process.
+- The JWT expires after 900s and is not refreshed, so a long TUI session is disconnected after that. Use a service token for long-running operations.
+- Pairing codes are single-use and allow three attempts; `/pair/register` is unauthenticated by design. The CLI never retries, and never logs the code, the private key or the JWT.
 
 <div align="right">
 
@@ -233,6 +273,8 @@ export RP_SERVICE_TOKEN='<token>'
 export ROBOPARTY_TLS_PIN='<spki-sha256>'
 ```
 
+Neither value is mandatory if the robot hands out a pairing URI: `roboparty --host <robot> pair --uri 'roboparty://pair?data=...'` stores an app key and logs in for you (see [🔗 Pairing](#-pairing)). A service token still wins whenever both are configured.
+
 | Variable | Default | Description |
 |---|---|---|
 | `ROBOPARTY_HOST` | `127.0.0.1` | rp_server address. |
@@ -243,6 +285,7 @@ export ROBOPARTY_TLS_PIN='<spki-sha256>'
 | `ROBOPARTY_TRANSPORT` | `json` | `json` or `proto`. |
 | `ROBOPARTY_DEVICE_ID` | `roboparty-cli` | Header `device_id` for protobuf frames. |
 | `ROBOPARTY_SAMPLE_DIR` | `/opt/roboparty/sample` | Directory containing upstream example scripts. |
+| `ROBOPARTY_PAIR_FILE` | `~/.config/roboparty/paired.json` | Paired app keys (one entry per `host:port`, mode `0600`). |
 | `ROBOPARTY_INSECURE_LOCAL` | `0` | Enables `ws://`; rejected for non-loopback hosts. |
 
 > `.env` files are not read by this CLI; export variables in the invoking shell or service unit.
@@ -334,7 +377,7 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 |---|---|
 | `/opt/roboparty/sample` | Upstream `roboparty_example` scripts invoked by `board`. |
 | `/etc/rp-server/auth/tls.crt` | Typical PEM trust anchor passed via `--ca-cert`. |
-| `~/.cache` *(none required)* | This CLI writes no token or telemetry cache to disk. |
+| `~/.cache` *(none required)* | No token or telemetry cache: the only file this CLI writes is the paired app key (`~/.config/roboparty/paired.json`, mode `0600`). |
 
 ### 8. Intranet / air-gapped deployment
 
@@ -539,6 +582,7 @@ Clients in other languages are maintained upstream and follow the same protocol 
 - **Python client** — relies on the host `ca-certificates` plus an optional `--ca-cert` trust anchor; it bundles no trust store.
 - **TLS pin** — `tlsSpkiSha256` from pairing is pinned to the peer certificate's SPKI at the TLS layer; a mismatch aborts with exit code `3` before any control frame. The `/identity` field is only a secondary consistency check.
 - **Tokens** — headers only; never in URLs, logs or `README` examples.
+- **App key** — the paired EC P-256 private key is the only credential written to disk (`paired.json`, mode `0600` inside a `0700` directory); JWTs stay in memory and expire after 900s.
 
 ```bash
 roboparty --json identity | jq -r '.tlsSpkiSha256 // .spkiSha256'

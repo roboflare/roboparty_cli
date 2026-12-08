@@ -43,7 +43,9 @@ class Config:
     insecure_local: bool = False
     device_id: str = "roboparty-cli"
     sample_dir: str = DEFAULT_SAMPLE_DIR
+    pair_file: Optional[str] = None
     identity: Optional[dict] = field(default=None, repr=False)
+    token_expires_at: Optional[float] = field(default=None, repr=False)
 
     @classmethod
     def from_args(cls, args, env=None):
@@ -73,6 +75,7 @@ class Config:
             insecure_local=bool(getattr(args, "insecure_local", False)) or _env_bool("ROBOPARTY_INSECURE_LOCAL"),
             device_id=str(getattr(args, "device_id", None) or env.get("ROBOPARTY_DEVICE_ID", "roboparty-cli")),
             sample_dir=str(getattr(args, "sample_dir", None) or env.get("ROBOPARTY_SAMPLE_DIR", DEFAULT_SAMPLE_DIR)),
+            pair_file=(getattr(args, "pair_file", None) or env.get("ROBOPARTY_PAIR_FILE") or None),
         )
 
     @property
@@ -102,7 +105,9 @@ class Config:
 
     def require_token(self):
         if not self.token:
-            raise UsageError("Bearer token required: pass --token or set RP_SERVICE_TOKEN")
+            raise UsageError(
+                "Bearer token required: pass --token or set RP_SERVICE_TOKEN "
+                "(or run 'roboparty pair --uri ...' to pair this machine)")
         return self.token
 
     def headers(self):

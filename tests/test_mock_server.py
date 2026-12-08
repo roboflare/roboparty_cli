@@ -1,13 +1,18 @@
 """The mock rp_server behind scripts/dev_run.sh and the e2e harness."""
 
+import base64
 import inspect
 import json
+import socket
+import time
 import urllib.error
 import urllib.request
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from roboparty_cli import mock_server
+from roboparty_cli import mock_server, pairing
 from roboparty_cli.config import Config
 from roboparty_cli.session import Session
 from roboparty_cli.tui import TuiApp
@@ -129,3 +134,134 @@ def test_tui_commands_run_against_the_mock(machine):
         wait_for(lambda: any(message.get("type") == "control" for message in machine.messages))
     finally:
         session.close()
+
+
+def test_register_document_validates_the_payload():
+    machine = mock_server.MockRobot()
+    assert mock_server.register_document(machine, b"not json")[0] == 400
+    assert mock_server.register_document(machine, b"\xff")[0] == 400
+    status, document = mock_server.register_document(machine, b"[1]")
+    assert status == 400 and "not an object" in document["error"]["message"]
+    status, document = mock_server.register_document(
+        machine, json.dumps({"code": "000000"}).encode())
+    assert document["error"]["code"] == "PAIR_CODE_INVALID"
+    status, document = mock_server.register_document(
+        machine, json.dumps({"code": "E2E123", "appPublicKey": "!!"}).encode())
+    assert document["error"]["code"] == "INVALID_PUBLIC_KEY"
+
+    key = pairing.generate_app_key()
+    status, document = mock_server.register_document(
+        machine, json.dumps({"code": "E2E123", "appPublicKey": key.public_key_der_base64,
+                             "deviceName": "cli"}).encode())
+    assert status == 200
+    assert document["appKeyId"] == key.app_key_id
+    assert machine.paired[document["appKeyId"]]["device_name"] == "cli"
+    assert machine.pair_requests[-1]["code"] == "E2E123"
+
+
+def signed_challenge(private_key, device_id):
+    signature = private_key.sign(
+        "{}:{}".format(device_id, mock_server.CHALLENGE_CODE).encode("utf-8"),
+        ec.ECDSA(hashes.SHA256()))
+    return base64.b64encode(signature).decode("ascii")
+
+
+def test_verified_challenge_checks_the_signature():
+    machine = mock_server.MockRobot()
+    assert mock_server.verified_challenge(machine, {"device_id": "nobody"}) is False
+    assert mock_server.verified_challenge(machine, {"device_id": 7}) is False
+    machine.paired["pending"] = {"public_key": None}
+    assert mock_server.verified_challenge(machine, {"device_id": "pending"}) is False
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    machine.paired["appkey"] = {
+        "public_key": private_key.public_key(),
+        "device_name": "cli",
+    }
+    good = {"device_id": "appkey", "signature": signed_challenge(private_key, "appkey")}
+    assert mock_server.verified_challenge(machine, good) is True
+    assert mock_server.verified_challenge(machine, dict(good, signature="!!")) is False
+    wrong = {"device_id": "appkey",
+             "signature": base64.b64encode(private_key.sign(
+                 b"other", ec.ECDSA(hashes.SHA256()))).decode()}
+    assert mock_server.verified_challenge(machine, wrong) is False
+
+
+def test_auth_frames_answer_challenges_and_reject_bad_signatures():
+    machine = mock_server.MockRobot()
+    frames, authenticated = mock_server.auth_frames(
+        {"type": "auth_request", "device_id": "x"}, machine, False)
+    assert authenticated is False
+    assert frames[0]["challenge_code"] == mock_server.CHALLENGE_CODE
+
+    frames, authenticated = mock_server.auth_frames(
+        {"type": "challenge_response", "device_id": "x", "signature": "!"}, machine, False)
+    assert authenticated is False
+    assert frames[0] == {"type": "auth_result", "ok": False, "reason": "bad signature"}
+
+    frames, authenticated = mock_server.auth_frames({"type": "control"}, machine, True)
+    assert frames is None and authenticated is True
+
+
+class ChunkSocket:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    def recv(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+def test_read_request_handles_empty_and_split_bodies():
+    assert mock_server.read_request(ChunkSocket([])) == (None, None)
+    head, body = mock_server.read_request(ChunkSocket([
+        b"POST /pair/register HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc",
+        b"defghij",
+    ]))
+    assert head.startswith(b"POST /pair/register")
+    assert body == b"abcdefghij"
+    truncated_head, truncated_body = mock_server.read_request(ChunkSocket([
+        b"POST /pair/register HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc",
+    ]))
+    assert truncated_head.startswith(b"POST ") and truncated_body == b"abc"
+
+
+def test_http_endpoints_answer_pairing_requests(machine):
+    base = "http://127.0.0.1:{}".format(machine.port)
+    with pytest.raises(urllib.error.HTTPError) as unknown:
+        urllib.request.urlopen(urllib.request.Request(base + "/nope", data=b"{}", method="POST"))
+    assert unknown.value.code == 404
+
+    key = pairing.generate_app_key()
+    request = urllib.request.Request(
+        base + "/pair/register",
+        data=json.dumps({"code": mock_server.PAIR_CODE,
+                         "appPublicKey": key.public_key_der_base64,
+                         "deviceName": "cli"}).encode(),
+        method="POST", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request) as response:
+        document = json.loads(response.read().decode())
+    assert document["appKeyId"] == key.app_key_id
+    assert document["appKeyId"] in machine.paired
+
+
+def test_relay_ignores_a_client_that_disconnects_immediately(machine):
+    socket.create_connection(("127.0.0.1", machine.port), timeout=2).close()
+    time.sleep(0.05)
+    with urllib.request.urlopen(
+            "http://127.0.0.1:{}/health".format(machine.port), timeout=2) as response:
+        assert json.loads(response.read().decode())["status"] == "ok"
+
+
+def test_websocket_rejects_frames_until_authenticated(machine):
+    machine.require_auth = True
+    url = "ws://127.0.0.1:{}/ws-json".format(machine.port)
+    with connect_without_proxy(url) as websocket:
+        websocket.send(json.dumps({"type": "lease.acquire"}))
+        assert json.loads(websocket.recv())["code"] == "UNAUTHORIZED"
+
+        websocket.send(json.dumps({"type": "auth_request", "device_id": "nobody"}))
+        assert json.loads(websocket.recv())["type"] == "challenge"
+
+        websocket.send(json.dumps({
+            "type": "challenge_response", "device_id": "nobody", "signature": "!"}))
+        assert json.loads(websocket.recv())["ok"] is False

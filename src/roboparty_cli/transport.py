@@ -26,9 +26,10 @@ except ImportError:  # websockets 10.x on Debian packages
 class Transport:
     """Owns one WebSocket connection and a per-sender sequence counter."""
 
-    def __init__(self, config, verify_identity=True):
+    def __init__(self, config, verify_identity=True, headers=None):
         self.config = config
         self.verify_identity = verify_identity
+        self._headers = headers
         self.ws = None
         self._manager = None
         self._sequence = itertools.count(1)
@@ -48,7 +49,10 @@ class Transport:
             except CliError:
                 raise
         kwargs = {
-            _HEADER_KWARG: auth.bearer_headers(self.config),
+            # headers={} means an anonymous handshake (the challenge login); None
+            # keeps the default Bearer header.
+            _HEADER_KWARG: (auth.bearer_headers(self.config) if self._headers is None
+                            else dict(self._headers)),
             "ssl": ssl_context,
             "open_timeout": self.config.timeout,
             "close_timeout": 1,

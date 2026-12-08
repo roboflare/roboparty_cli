@@ -183,3 +183,23 @@ def verify_identity(config, context=None):
 
 def bearer_headers(config):
     return {"Authorization": "Bearer {}".format(config.require_token())}
+
+
+def ensure_token(config):
+    """Return a bearer token, logging in with the paired app key when needed.
+
+    Returns None when neither a token nor pairing credentials are available, so
+    callers keep their existing "missing token" behaviour (and its exit code).
+    """
+    if config.token:
+        return config.token
+    # Imported lazily: app_auth imports transport, which imports this module.
+    from . import app_auth, pairing
+
+    entry = pairing.load_entry(config)
+    if not entry:
+        return None
+    token, expires_at = app_auth.challenge_login(config, entry)
+    config.token = token
+    config.token_expires_at = expires_at
+    return token

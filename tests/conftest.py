@@ -241,7 +241,7 @@ PROXY_ENV = (
 ROBOPARTY_ENV = (
     "RP_SERVICE_TOKEN", "ROBOPARTY_TOKEN", "ROBOPARTY_TLS_PIN",
     "ROBOPARTY_HOST", "ROBOPARTY_PORT", "ROBOPARTY_TRANSPORT",
-    "ROBOPARTY_INSECURE_LOCAL", "ROBOPARTY_SAMPLE_DIR",
+    "ROBOPARTY_INSECURE_LOCAL", "ROBOPARTY_SAMPLE_DIR", "ROBOPARTY_PAIR_FILE",
 )
 
 
@@ -262,19 +262,27 @@ def robot():
         thread.join(timeout=2)
 
 
-def run_cli(machine, *args, token="e2e-token", pin="sha256:AA:BB", timeout=15):
-    """Run the installed entry point as a subprocess against the fake robot."""
+def run_cli(machine, *args, token="e2e-token", pin="sha256:AA:BB", pair_file=None, timeout=15):
+    """Run the installed entry point as a subprocess against the fake robot.
+
+    ``token=None`` omits ``--token`` so the CLI has to log in with a paired app
+    key instead; ``pair_file`` points the credential store at a tmp path.
+    """
     environment = os.environ.copy()
     for name in PROXY_ENV + ROBOPARTY_ENV:
         environment.pop(name, None)
     environment["PYTHONPATH"] = str(SRC) + os.pathsep + environment.get("PYTHONPATH", "")
     environment["PYTHONUNBUFFERED"] = "1"
+    if pair_file is not None:
+        environment["ROBOPARTY_PAIR_FILE"] = str(pair_file)
     command = [
         sys.executable, "-m", "roboparty_cli.cli",
         "--host", "127.0.0.1", "--port", str(machine.port),
-        "--insecure-local", "--token", token, "--tls-pin", pin,
-        *args,
+        "--insecure-local", "--tls-pin", pin,
     ]
+    if token is not None:
+        command += ["--token", token]
+    command += list(args)
     return subprocess.run(
         command, cwd=str(ROOT), env=environment,
         capture_output=True, text=True, timeout=timeout,

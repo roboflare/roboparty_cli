@@ -1,9 +1,14 @@
 """Black-box CLI tests against the local fake robot server."""
 
+import base64
 import json
+import stat
+import time
 
 import pytest
 from conftest import run_cli
+
+from roboparty_cli import pairing
 
 pytestmark = pytest.mark.e2e
 
@@ -146,3 +151,90 @@ def test_error_exit_codes(robot):
     invalid = run_cli(robot, "--port", "-1", "health")
     assert invalid.returncode == 2
     assert "port must be between 1 and 65535" in invalid.stderr
+
+
+def pairing_uri(robot, **overrides):
+    """Build the URI the robot's QR code would carry, signed with its device key."""
+    data = {
+        "version": 1,
+        "code": "E2E123",
+        "expiresAt": int(time.time() * 1000) + 600000,
+        "tlsEnabled": True,
+        "tlsSpkiSha256": "sha256:AA:BB",
+        "deviceSpkiSha256": robot.device_spki_sha256,
+        "softwareSn": "sn",
+        "serial": "serial",
+        "machineId": "machine",
+    }
+    data.update(overrides)
+    signature = robot.device_key.sign(pairing.canonical_payload(data).encode("utf-8"))
+    data["signature"] = base64.b64encode(signature).decode("ascii")
+    blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    return "roboparty://pair?data=" + base64.urlsafe_b64encode(blob).decode("ascii").rstrip("=")
+
+
+def test_pairing_unlocks_token_less_commands(robot, tmp_path):
+    """The whole pairing contract: URI -> register -> JWT -> HTTP and WS control."""
+    robot.require_auth = True
+    pair_file = tmp_path / "paired.json"
+    robot_file_key = "127.0.0.1:{}".format(robot.port)
+
+    paired = run_cli(robot, "pair", "--uri", pairing_uri(robot), token=None, pair_file=pair_file)
+    assert paired.returncode == 0, paired.stderr
+    assert "paired with {}".format(robot_file_key) in paired.stdout
+    assert "E2E123" not in paired.stdout + paired.stderr
+
+    stored = json.loads(pair_file.read_text(encoding="utf-8"))
+    entry = stored["robots"][robot_file_key]
+    assert entry["appKeyId"] in robot.paired
+    assert entry["tlsPin"] == "aabb"
+    assert stat.S_IMODE(pair_file.stat().st_mode) == 0o600
+    assert robot.pair_requests[-1]["code"] == "E2E123"
+    assert robot.pair_requests[-1]["deviceName"] == "roboparty-cli"
+
+    again = run_cli(robot, "pair", "--uri", pairing_uri(robot), token=None, pair_file=pair_file)
+    assert again.returncode == 2
+    assert "already paired" in again.stderr
+
+    health = run_cli(robot, "health", token=None, pair_file=pair_file)
+    assert health.returncode == 0, health.stderr
+    # /health is public, so it must not carry (or need) a token.
+    assert any(request["path"] == "/health" and request["authorization"] is None
+               for request in robot.http_requests)
+
+    status = run_cli(robot, "--json", "status", token=None, pair_file=pair_file)
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["state"] == "idle"
+    assert "e2e-jwt" not in status.stdout + status.stderr
+    assert any(request["path"] == "/api/status" and request["authorization"] == "Bearer e2e-jwt"
+               for request in robot.http_requests)
+
+    robot.messages.clear()
+    lease = run_cli(robot, "--transport", "proto", "lease", "acquire",
+                    token=None, pair_file=pair_file)
+    assert lease.returncode == 0, lease.stderr
+    kinds = [message.get("type") for message in robot.messages]
+    assert kinds.index("auth_request") < kinds.index("challenge_response")
+    assert kinds.index("challenge_response") < kinds.index("lease.acquire")
+
+    forgot = run_cli(robot, "pair", "--forget", token=None, pair_file=pair_file)
+    assert forgot.returncode == 0
+    assert "forgot pairing for {}".format(robot_file_key) in forgot.stdout
+
+    denied = run_cli(robot, "lease", "acquire", token=None, pair_file=pair_file)
+    assert denied.returncode == 2
+    assert "roboparty pair --uri" in denied.stderr
+
+
+def test_pairing_rejects_a_uri_the_robot_did_not_sign(robot, tmp_path):
+    uri = pairing_uri(robot)
+    payload = uri.split("data=", 1)[1]
+    blob = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    blob["softwareSn"] = "tampered-after-signing"
+    tampered = base64.urlsafe_b64encode(
+        json.dumps(blob, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    result = run_cli(robot, "pair", "--uri", "roboparty://pair?data=" + tampered,
+                     token=None, pair_file=tmp_path / "paired.json")
+    assert result.returncode == 3
+    assert "signature does not match" in result.stderr
+    assert not (tmp_path / "paired.json").exists()

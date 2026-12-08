@@ -374,3 +374,92 @@ def test_dispatch_text_reports_usage_errors_without_exiting():
     with pytest.raises(commands.UsageError, match="interactive mode"):
         commands.dispatch_text(session, "--help")
     assert session.calls == []
+
+
+class FakePayload:
+    tls_spki_sha256 = "sha256:AA:BB"
+
+
+def test_pair_forget_and_argument_checks(tmp_path):
+    config = Config(pair_file=str(tmp_path / "paired.json"))
+    result, output = dispatch(config, ["pair", "--forget"])
+    assert result == 0 and "no stored pairing" in output[0]
+
+    pairing_entry = {"appKeyId": "abc", "privateKeyPem": "pem"}
+    commands.pairing.save_credentials(config, pairing_entry)
+    result, output = dispatch(config, ["pair", "--forget"])
+    assert result == 0 and "forgot pairing" in output[0]
+    assert commands.pairing.load_entry(config) is None
+
+    result, output = dispatch(Config(json_output=True, pair_file=str(tmp_path / "p.json")),
+                              ["pair", "--forget"])
+    assert json.loads(output[0])["removed"] is False
+
+    with pytest.raises(commands.UsageError, match="cannot be combined"):
+        dispatch(Config(), ["pair", "--forget", "--uri", "roboparty://pair?data=x"])
+    with pytest.raises(commands.UsageError, match="needs --uri"):
+        dispatch(Config(), ["pair"])
+
+
+def pair_stubs(monkeypatch, replaced=(), token="jwt-secret", expires_at=1234.0):
+    calls = {}
+
+    def register(config, payload, public_key, device_name):
+        calls["register"] = {"config": config, "public_key": public_key,
+                             "device_name": device_name}
+        return "appkey0000000001", list(replaced)
+
+    def login(config, entry):
+        calls["login"] = {"config": config, "entry": entry}
+        return token, expires_at
+
+    monkeypatch.setattr(commands.pairing, "parse_pairing_uri", lambda uri: FakePayload())
+    monkeypatch.setattr(commands.auth, "fetch_identity", lambda config: {"devicePublicKey": "x"})
+    monkeypatch.setattr(commands.pairing, "verify_pairing_payload",
+                        lambda payload, identity: calls.setdefault("verified", identity))
+    monkeypatch.setattr(commands.pairing, "register_app", register)
+    monkeypatch.setattr(commands.app_auth, "challenge_login", login)
+    return calls
+
+
+def test_pair_registers_logs_in_and_stores_credentials(monkeypatch, tmp_path):
+    pair_file = tmp_path / "paired.json"
+    calls = pair_stubs(monkeypatch, replaced=["oldkey"])
+    config = Config(pair_file=str(pair_file))
+    result, output = dispatch(config, ["pair", "--uri", "roboparty://pair?data=x"])
+
+    assert result == 0
+    assert output[0] == "paired with 127.0.0.1:9000 as appkey0000000001; robot replaced oldkey"
+    assert "jwt-secret" not in output[0]
+    assert calls["verified"] == {"devicePublicKey": "x"}
+    assert calls["register"]["config"].tls_pin == "aabb"
+    assert calls["register"]["device_name"] == "roboparty-cli"
+    entry = calls["login"]["entry"]
+    assert entry["appKeyId"] == "appkey0000000001"
+    assert entry["privateKeyPem"].startswith("-----BEGIN PRIVATE KEY-----")
+    assert entry["tlsPin"] == "aabb"
+
+    stored = json.loads(pair_file.read_text(encoding="utf-8"))
+    assert stored["robots"]["127.0.0.1:9000"]["deviceName"] == "roboparty-cli"
+
+
+def test_pair_json_output_and_force(monkeypatch, tmp_path):
+    pair_file = tmp_path / "paired.json"
+    pair_stubs(monkeypatch)
+    config = Config(json_output=True, pair_file=str(pair_file))
+    result, output = dispatch(config, ["pair", "--uri", "roboparty://pair?data=x",
+                                       "--device-name", "workstation"])
+    assert result == 0
+    document = json.loads(output[0])
+    assert document["paired"] is True
+    assert document["appKeyId"] == "appkey0000000001"
+    assert document["replaced"] == []
+    assert document["expiresAt"] == 1234.0
+    assert "jwt-secret" not in output[0]
+
+    with pytest.raises(commands.UsageError, match="already paired"):
+        dispatch(config, ["pair", "--uri", "roboparty://pair?data=x"])
+
+    pair_stubs(monkeypatch)
+    result, _ = dispatch(config, ["pair", "--uri", "roboparty://pair?data=x", "--force"])
+    assert result == 0

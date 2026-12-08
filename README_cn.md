@@ -26,6 +26,7 @@
 **CLI & deploy**
 
 - [🧰 命令行](#-命令行)
+- [🔗 配对](#-配对)
 - [🎮 交互模式](#-交互模式)
 - [🛳 部署](#-部署)
 - [🔨 开发](#-开发)
@@ -59,6 +60,7 @@
 
 - 🧩 **双传输路径** — `/ws-json` 使用兼容 `json_gateway.py` 的文本 JSON 帧；`/ws` 使用带子协议 `roboparty.v2.proto` 的 `roboparty.v1` `Envelope` 二进制帧（租约与心跳在两条路径上都是 JSON 文本帧）。
 - 🔏 **Fail-closed 安全** — Bearer token 只放 header；远程主机强制 TLS SPKI pin；始终校验主机名；没有 trust-all 回退。
+- 🔗 **配对与应用密钥** — `pair --uri` 用机器人签名的二维码注册本机 EC P-256 公钥，之后每条命令都用 challenge-response 换取 JWT；私钥保存在权限 `0600` 的文件里，token 从不落盘。
 - 🎮 **共享会话** — 一次性命令与 TUI 共用 `Session`：租约所有权、后台心跳（`1s`）、输入刷新（`20Hz`）与遥测缓冲。
 - 🛑 **显式停止语义** — `estop` 锁存软件停止；`estop-clear` 清除锁存（TUI 内会自动重获控制，一次性命令需再次 `lease acquire`）。`move stop` 不受租约门禁。`reset` 仅 admin 可用，且*不是*急停。
 - 📦 **板端 SDK 包装** — `board motors|imu|motion|set-zero` 调用 `/opt/roboparty/sample` 下的上游 `roboparty_example` 脚本，不重复实现硬件驱动。
@@ -105,7 +107,9 @@
 | **`session.py`** | 持久连接、租约状态机、心跳、点动循环与遥测缓冲。 |
 | **`transport.py`** | 同步 WebSocket 客户端，兼容 `websockets` 10.x / 11+ 的 header 关键字。 |
 | **`protocol.py`** | JSON 包构造器、protobuf `Envelope` 构造器、解码与错误映射。 |
-| **`auth.py`** | `GET /identity` pin 校验、SSL 上下文构建与 Bearer header 组装。 |
+| **`auth.py`** | `GET /identity` pin 校验、SSL 上下文构建、Bearer header 组装与自动换取 token。 |
+| **`pairing.py`** | 配对 URI 解析、Ed25519 设备签名校验、EC P-256 应用密钥、`/pair/register` 与凭据文件。 |
+| **`app_auth.py`** | `/ws-json` challenge-response 登录，用配对的应用密钥换取 JWT。 |
 | **`config.py`** | CLI/环境优先级、loopback 检测与 WebSocket URL 构造。 |
 | **`errors.py`** | 带退出码的错误类型及 `CONTROL_BUSY` / `CONTROL_STOPPED` 映射。 |
 | **`tui.py`** | curses 界面：状态栏、命令日志、遥测面板、行编辑器与点动热键。 |
@@ -194,11 +198,47 @@ roboparty board motors
 roboparty board imu
 roboparty board motion --motion_file walk.npz --config_file robot.yaml --speed 0.5
 roboparty board set-zero
+
+# 配对（详见「配对」小节）
+roboparty --host 192.168.1.20 pair --uri 'roboparty://pair?data=...'
+roboparty --host 192.168.1.20 pair --forget
 ```
 
 > `policy` 与 `reset` 只在二进制 `/ws` 上暴露，需要 `--transport proto`。`reset` 还需 `admin` scope，用于清除电机错误——它不是急停。
 >
 > `button` 接受 17 个按键名，但 JSON 网关只映射 12 个（`a`、`b`、`x`、`y`、`lb`、`rb`、`ltb`、`rtb`、`du`、`dd`、`dl`、`dr`）。`ls`、`rs`、`start`、`select`、`mode` 只在 protobuf 路径存在；在 `--transport json` 下会直接以退出码 `7` 失败，而不是被静默丢弃。
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🔗 配对
+
+`roboparty` 可以向机器人注册自己，用应用密钥代替服务 token 鉴权。URI 来自机器人的二维码（或仅 localhost 可取的 `POST /pair/code`），并由机器人的 Ed25519 设备密钥签名，因此过期或被篡改的二维码会在注册之前就被拒绝。
+
+```bash
+# 1. 在机器人本机取一次性 URI（该接口仅 localhost 可用）
+curl -sX POST http://127.0.0.1:9000/pair/code | jq -r .uri
+
+# 2. 注册本机，并立刻做一次 challenge-response 自检
+roboparty --host 192.168.1.20 pair --uri 'roboparty://pair?data=...'
+
+# 3. 之后不再需要 token：CLI 用应用密钥换 JWT
+roboparty --host 192.168.1.20 health
+roboparty --host 192.168.1.20 --transport proto lease acquire
+
+# 4. 用新码重新配对，或删除本机密钥
+roboparty --host 192.168.1.20 pair --uri '<new URI>' --force
+roboparty --host 192.168.1.20 pair --forget
+```
+
+- 应用私钥（EC P-256）保存在 `~/.config/roboparty/paired.json`，权限 `0600`，按 `host:port` 各一条；`--pair-file` / `ROBOPARTY_PAIR_FILE` 可改路径。它是 CLI 唯一写入磁盘的凭据——JWT 从不持久化。
+- `pair` 会在发送 6 位配对码之前校验 URI 携带的 TLS pin，并拒绝过期、签名不符或未启用 TLS 的 URI。应用公钥为 DER SPKI 的 base64，`appKeyId` 是 `sha256(DER)[:16]`。
+- token 优先级不变：`--token` > `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` > 配对应用密钥。需要凭据的命令会自动登录，并在本进程余下时间内复用该 JWT。
+- JWT 900s 过期且不会自动续期，因此长时间的 TUI 会话会被断开；长时操作请使用服务 token。
+- 配对码一次性、允许 3 次尝试，`/pair/register` 本身按设计不鉴权。CLI 不重试，也从不打印配对码、私钥或 JWT。
 
 <div align="right">
 
@@ -233,6 +273,8 @@ export RP_SERVICE_TOKEN='<token>'
 export ROBOPARTY_TLS_PIN='<spki-sha256>'
 ```
 
+如果机器人能给出配对 URI，这两个值都不是必需的：`roboparty --host <robot> pair --uri 'roboparty://pair?data=...'` 会保存应用密钥并自动登录（见 [🔗 配对](#-配对)）。两者同时存在时服务 token 优先。
+
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `ROBOPARTY_HOST` | `127.0.0.1` | rp_server 地址。 |
@@ -243,6 +285,7 @@ export ROBOPARTY_TLS_PIN='<spki-sha256>'
 | `ROBOPARTY_TRANSPORT` | `json` | `json` 或 `proto`。 |
 | `ROBOPARTY_DEVICE_ID` | `roboparty-cli` | protobuf header 中的 `device_id`。 |
 | `ROBOPARTY_SAMPLE_DIR` | `/opt/roboparty/sample` | 上游示例脚本目录。 |
+| `ROBOPARTY_PAIR_FILE` | `~/.config/roboparty/paired.json` | 配对应用密钥（按 `host:port` 一条，权限 `0600`）。 |
 | `ROBOPARTY_INSECURE_LOCAL` | `0` | 启用 `ws://`；非 loopback 会被拒绝。 |
 
 > 本 CLI 不读取 `.env` 文件；请在调用 shell 或服务 unit 中导出变量。
@@ -334,7 +377,7 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 |---|---|
 | `/opt/roboparty/sample` | `board` 调用的上游 `roboparty_example` 脚本。 |
 | `/etc/rp-server/auth/tls.crt` | 通过 `--ca-cert` 传入的典型 PEM 信任锚。 |
-| `~/.cache` *(无需)* | 本 CLI 不向磁盘写入 token 或遥测缓存。 |
+| `~/.cache` *(无需)* | 不写 token 或遥测缓存：本 CLI 唯一写入的文件是配对应用密钥（`~/.config/roboparty/paired.json`，权限 `0600`）。 |
 
 ### 8. 内网 / 离线部署
 
@@ -539,6 +582,7 @@ except CliError as exc:
 - **Python 客户端** — 依赖宿主机 `ca-certificates` 及可选的 `--ca-cert` 信任锚；不内置信任存储。
 - **TLS pin** — 配对得到的 `tlsSpkiSha256` 在 TLS 层绑定到对端证书 SPKI；不匹配以退出码 `3` 在控制帧发出前中止。`/identity` 字段只是附加一致性检查。
 - **Token** — 只放 header；绝不进入 URL、日志或 `README` 示例。
+- **应用密钥** — 配对得到的 EC P-256 私钥是唯一写入磁盘的凭据（`paired.json`，文件 `0600`、目录 `0700`）；JWT 只存在内存中，900s 过期。
 
 ```bash
 roboparty --json identity | jq -r '.tlsSpkiSha256 // .spkiSha256'

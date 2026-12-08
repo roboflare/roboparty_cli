@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import protocol
+from . import auth, protocol
 from .errors import ProtoDependencyError, StoppedError, TransportError, server_error
 from .transport import Transport
 
@@ -45,6 +45,8 @@ class Session:
     def open(self, acquire=False):
         if self._closed:
             raise TransportError("session is closed")
+        # Upgrade a paired app key to a JWT before the WebSocket handshake.
+        auth.ensure_token(self.config)
         self.transport.connect()
         self.identity = self.config.identity
         self._receive_thread = threading.Thread(target=self._receive_loop, name="roboparty-rx", daemon=True)

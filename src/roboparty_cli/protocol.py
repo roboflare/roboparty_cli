@@ -124,6 +124,16 @@ def json_stop(status, request_id=None):
     return message
 
 
+def json_auth_request(device_id):
+    """First frame of the /ws-json challenge-response handshake."""
+    return {"type": "auth_request", "device_id": device_id}
+
+
+def json_challenge_response(device_id, signature):
+    """Answer a challenge with the base64 DER signature over "<appKeyId>:<code>"."""
+    return {"type": "challenge_response", "device_id": device_id, "signature": signature}
+
+
 def _pb2():
     try:
         from roboparty.v1 import commands_pb2, envelope_pb2

@@ -11,10 +11,10 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
-from . import auth, protocol
+from . import app_auth, auth, pairing, protocol
 from .config import Config
 from .errors import BoardSdkError, LeaseError, TransportError, UsageError
 from .session import Session
@@ -34,11 +34,15 @@ COMMAND_TREE = {
     "estop-clear": [],
     "reset": [],
     "board": ["motors", "imu", "motion", "set-zero"],
+    "pair": ["--uri", "--device-name", "--forget"],
     "help": [],
     "clear": [],
     "exit": [],
     "quit": [],
 }
+
+# Endpoints the server middleware serves without a Bearer token (ws_server.py).
+PUBLIC_PATHS = frozenset({"/health", "/identity"})
 
 BOARD_SCRIPTS = {
     "motors": "motors_py_example.py",
@@ -97,6 +101,8 @@ def build_parser(parser_class=argparse.ArgumentParser):
                         help="allow plain ws:// for loopback debugging only")
     parser.add_argument("--device-id", help="device id used in protobuf headers")
     parser.add_argument("--sample-dir", help="directory containing roboparty_example scripts")
+    parser.add_argument("--pair-file",
+                        help="paired app credentials (default ~/.config/roboparty/paired.json)")
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose diagnostics")
     sub = parser.add_subparsers(dest="command")
 
@@ -143,12 +149,26 @@ def build_parser(parser_class=argparse.ArgumentParser):
     motion.add_argument("--config_file", required=True)
     motion.add_argument("--speed", type=float, default=1.0)
     motion.add_argument("--usd2urdf", action="store_true")
+
+    pair = sub.add_parser("pair", help="register this machine with a robot pairing URI")
+    pair.add_argument("--uri", help="roboparty://pair?data=... from the robot's QR code")
+    pair.add_argument("--device-name", default="roboparty-cli",
+                      help="name shown in the robot's paired-app list (default roboparty-cli)")
+    pair.add_argument("--forget", action="store_true",
+                      help="delete the stored app key for this host")
+    pair.add_argument("--force", action="store_true",
+                      help="replace an existing pairing with a new app key")
     return parser
 
 
 def _http_get(ctx, path):
     context = auth.build_ssl_context(ctx.config)
     auth.verify_identity(ctx.config, context)
+    if path not in PUBLIC_PATHS:
+        # Prefer a service token, fall back to the paired app key, and only then
+        # report that credentials are missing.
+        auth.ensure_token(ctx.config)
+        ctx.config.require_token()
     request = urllib.request.Request(ctx.config.http_base + path, method="GET")
     if ctx.config.token:
         request.headers.update(auth.bearer_headers(ctx.config))
@@ -358,6 +378,66 @@ def cmd_board(ctx, args):
     return 0
 
 
+def cmd_pair(ctx, args):
+    config = ctx.config
+    target = "{}:{}".format(config.host, config.port)
+    if args.forget:
+        if args.uri:
+            raise UsageError("--uri and --forget cannot be combined")
+        removed = pairing.forget_credentials(config)
+        ctx.emit(
+            {"removed": removed, "host": config.host, "port": config.port},
+            ("forgot pairing for {}".format(target) if removed
+             else "no stored pairing for {}".format(target)),
+        )
+        return 0
+    if not args.uri:
+        raise UsageError("pairing needs --uri 'roboparty://pair?data=...' (or --forget)")
+
+    payload = pairing.parse_pairing_uri(args.uri)
+    pair_config = replace(config, tls_pin=auth.normalise_pin(payload.tls_spki_sha256),
+                          identity=None)
+    identity = auth.fetch_identity(pair_config)
+    pairing.verify_pairing_payload(payload, identity)
+
+    existing = pairing.load_credentials(pair_config).get(pairing.robot_key(pair_config))
+    if existing and not args.force:
+        raise UsageError(
+            "already paired with {}; pass --force to register a new app key".format(target))
+
+    device_name = args.device_name or config.device_id
+    app_key = pairing.generate_app_key()
+    app_key_id, replaced = pairing.register_app(
+        pair_config, payload, app_key.public_key_der_base64, device_name)
+    entry = {
+        "appKeyId": app_key_id,
+        "privateKeyPem": app_key.private_key_pem,
+        "publicKeyDerBase64": app_key.public_key_der_base64,
+        "deviceName": device_name,
+        "tlsPin": pair_config.tls_pin,
+        "pairedAt": int(time.time()),
+    }
+    # Prove the new key works before leaving anything behind on disk. The JWT is
+    # deliberately discarded: it must never be printed or persisted.
+    _token, expires_at = app_auth.challenge_login(pair_config, entry)
+    pairing.save_credentials(pair_config, entry)
+    text = "paired with {} as {}".format(target, app_key_id)
+    if replaced:
+        text += "; robot replaced {}".format(", ".join(str(item) for item in replaced))
+    ctx.emit(
+        {
+            "paired": True,
+            "appKeyId": app_key_id,
+            "replaced": replaced,
+            "host": config.host,
+            "port": config.port,
+            "expiresAt": expires_at,
+        },
+        text,
+    )
+    return 0
+
+
 HANDLERS = {
     "health": lambda ctx, args: _command_http(ctx, "/health", "health"),
     "identity": lambda ctx, args: _command_http(ctx, "/identity", "identity"),
@@ -373,6 +453,7 @@ HANDLERS = {
     "estop-clear": cmd_estop_clear,
     "reset": cmd_reset,
     "board": cmd_board,
+    "pair": cmd_pair,
 }
 
 
