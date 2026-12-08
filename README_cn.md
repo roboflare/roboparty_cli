@@ -5,7 +5,7 @@
 
 **面向 RoboParty ROBOTO ORIGIN 机器人的 Python 控制平面。**
 
-[English](./README.md) · [简体中文](./README_cn.md) · [Docs](./README.md)
+[English](./README.md) · [简体中文](./README_cn.md)
 
 [![][release-shield]][release-link] [![][language-shield]][language-link] [![][license-shield]][license-link] [![][lastcommit-shield]][lastcommit-link]
 <br/>

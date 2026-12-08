@@ -5,7 +5,7 @@
 
 **A Python control plane for RoboParty ROBOTO ORIGIN robots.**
 
-[English](./README.md) · [简体中文](./README_cn.md) · [Docs](./README_cn.md)
+[English](./README.md) · [简体中文](./README_cn.md)
 
 [![][release-shield]][release-link] [![][language-shield]][language-link] [![][license-shield]][license-link] [![][lastcommit-shield]][lastcommit-link]
 <br/>
