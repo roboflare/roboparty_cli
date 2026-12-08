@@ -1,3 +1,10 @@
+roboparty-cli (0.7.0-1) unstable; urgency=medium
+
+  * Bump version to 0.7.0 across __init__.py, pyproject.toml and this
+    changelog.
+
+ -- lemonjia <angersax@sina.com>  Tue, 08 Dec 2026 20:57:00 +0800
+
 roboparty-cli (0.6.1-1) unstable; urgency=medium
 
   * The TUI keeps moving after the server revokes control. rp_server releases
