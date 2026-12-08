@@ -162,6 +162,44 @@ def test_telemetry_streams_only_wanted_new_messages(monkeypatch):
     assert len(output) == 1
 
 
+def test_telemetry_prints_frames_without_timestamp_or_sequence(monkeypatch):
+    class TickingSession(FakeSession):
+        def __init__(self, config, verify_identity=True):
+            super().__init__(config, verify_identity)
+            self.count = 0
+
+        def telemetry_snapshot(self):
+            self.count += 1
+            return {"battery": {"type": "battery", "voltage": 11.0 + self.count}}
+
+    monkeypatch.setattr(commands, "Session", TickingSession)
+    clocks = iter([0.0, 0.0, 0.005, 0.01])
+    monkeypatch.setattr(commands.time, "monotonic", lambda: next(clocks, 1.0))
+    monkeypatch.setattr(commands.time, "sleep", lambda seconds: None)
+    result, output = dispatch(Config(), ["telemetry", "--types", "battery", "--duration", "0.01"])
+    assert result == 0
+    assert len(output) == 3 and len(set(output)) == 3
+
+
+def test_telemetry_warns_when_the_lease_is_held_elsewhere(monkeypatch):
+    from roboparty_cli.errors import LeaseError
+
+    class BusySession(FakeSession):
+        def acquire(self):
+            self.calls.append(("acquire_blocked",))
+            raise LeaseError("CONTROL_BUSY: another controller owns the robot")
+
+    monkeypatch.setattr(commands, "Session", BusySession)
+    clocks = iter([0.0, 0.0, 0.01])
+    monkeypatch.setattr(commands.time, "monotonic", lambda: next(clocks, 1.0))
+    monkeypatch.setattr(commands.time, "sleep", lambda seconds: None)
+
+    errors = []
+    ctx = commands.CommandContext(Config(), out=lambda message: None, err=errors.append)
+    assert commands.cmd_telemetry(ctx, parse("telemetry", "--duration", "0.01")) == 0
+    assert any("CONTROL_BUSY" in line for line in errors)
+
+
 def test_lease_commands_with_one_shot_and_shared_sessions(monkeypatch):
     monkeypatch.setattr(commands, "Session", FakeSession)
     result, output = dispatch(Config(), ["lease", "status"])
@@ -182,12 +220,25 @@ def test_movement_button_and_safety_commands(monkeypatch):
     monkeypatch.setattr(commands, "Session", FakeSession)
     monkeypatch.setattr(commands.time, "sleep", lambda seconds: None)
 
+    created = []
+
+    class CapturingSession(FakeSession):
+        def __init__(self, config, verify_identity=True):
+            super().__init__(config, verify_identity)
+            created.append(self)
+
+    monkeypatch.setattr(commands, "Session", CapturingSession)
     result, output = dispatch(Config(), ["move", "stop"])
     assert result == 0 and "stopped" in output[0]
+    assert ("acquire",) not in created[0].calls
+    assert ("control", "stop") in created[0].calls
 
+    monkeypatch.setattr(commands, "Session", FakeSession)
     shared = FakeSession(Config())
     dispatch(Config(), ["move", "stop"], session=shared)
     assert ("stop_jog",) in shared.calls
+    assert ("control", "stop") in shared.calls
+    assert ("acquire",) not in shared.calls
 
     for tokens, expected in (
         (["move", "forward", "--duration", "0.1"], "moved"),
@@ -269,6 +320,20 @@ def test_dispatch_text_and_unsupported_commands(monkeypatch):
         def parse_args(self, tokens):
             return Namespace(command=None)
 
-    monkeypatch.setattr(commands, "build_parser", lambda: NoCommandParser())
+    monkeypatch.setattr(commands, "build_parser", lambda parser_class=None: NoCommandParser())
     with pytest.raises(ValueError, match="unknown command"):
         commands.dispatch_text(session, "gibberish")
+
+
+def test_dispatch_text_reports_usage_errors_without_exiting():
+    logged = []
+    session = FakeSession(Config())
+    session.output = logged.append
+
+    with pytest.raises(commands.UsageError, match="required"):
+        commands.dispatch_text(session, "move")
+    with pytest.raises(commands.UsageError):
+        commands.dispatch_text(session, "health --bogus")
+    with pytest.raises(commands.UsageError, match="interactive mode"):
+        commands.dispatch_text(session, "--help")
+    assert session.calls == []

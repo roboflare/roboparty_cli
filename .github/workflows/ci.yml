@@ -10,14 +10,19 @@ permissions:
 
 jobs:
   coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: coverage (${{ matrix.python-version }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # requires-python in pyproject.toml says >=3.8, so 3.8 is verified here too.
+        python-version: ["3.8", "3.11"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -40,3 +45,21 @@ jobs:
           python -m pip install -e '.[test]' 'websockets>=11'
       - name: Run e2e tests
         run: python -m pytest -q -m e2e
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff
+      - name: Ruff
+        run: ruff check .
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh

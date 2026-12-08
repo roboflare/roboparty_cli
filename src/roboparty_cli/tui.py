@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import curses
-import shlex
 import time
 
 from .commands import COMMAND_TREE

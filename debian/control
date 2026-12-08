@@ -7,7 +7,8 @@ Standards-Version: 4.6.0
 
 Package: roboparty-cli
 Architecture: all
-Depends: python3, python3-websockets, ${misc:Depends}
+Depends: python3, python3-websockets (>= 10), ${misc:Depends}
+Suggests: python3-protobuf
 Description: Python CLI and TUI for RoboParty ROBOTO ORIGIN robots
  Provides authenticated JSON/protobuf control of roboparty_rp_server,
  including telemetry, movement, safety commands and an interactive curses

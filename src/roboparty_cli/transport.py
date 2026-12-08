@@ -58,6 +58,9 @@ class Transport:
         try:
             self._manager = _ws_connect(self.config.ws_url, **kwargs)
             self.ws = self._manager.__enter__()
+        except CliError:
+            # Keep the exit code of the CLI error (e.g. a TLS pin failure is exit 3).
+            raise
         except Exception as exc:
             raise TransportError("cannot connect to {}: {}".format(self.config.ws_url, exc))
         return self

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import secrets
+import sys
 import threading
 import time
 
@@ -14,6 +15,7 @@ from .transport import Transport
 HEARTBEAT_INTERVAL = 1.0
 INPUT_INTERVAL = 0.05
 TELEMETRY_TYPES = ("imu", "battery", "motors")
+LEASE_TYPES = ("lease", "lease_response")
 
 
 class Session:
@@ -61,8 +63,9 @@ class Session:
             if self.leased:
                 self.send_control("stop")
                 self.release(wait=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Nothing can be sent when the link is already gone; say so instead of hiding it.
+            self._warn("could not send a neutral frame or release the lease: {}".format(exc))
         self.transport.close()
         for thread in (self._jog_thread, self._heartbeat_thread, self._receive_thread):
             if thread and thread.is_alive() and thread is not threading.current_thread():
@@ -74,6 +77,14 @@ class Session:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+    def _warn(self, message):
+        text = "warning: {}".format(message)
+        if self.config.json_output:
+            # Keep --json stdout machine-readable.
+            print(text, file=sys.stderr)
+            return
+        self.output(text)
 
     # -- receiving -----------------------------------------------------
     def _receive_loop(self):
@@ -157,11 +168,27 @@ class Session:
             self._send(protocol.proto_button(self.config, sequence + 1, name, False))
 
     # -- lease ---------------------------------------------------------
+    def _lease_message(self, action):
+        """Lease frames follow the negotiated transport, not the default one."""
+        if self.config.transport == "json":
+            return protocol.json_lease(action)
+        return protocol.proto_lease(self.config, self.transport.next_sequence(), action)
+
+    def _heartbeat_message(self):
+        if self.config.transport == "json":
+            return protocol.json_heartbeat()
+        return protocol.proto_lease(self.config, self.transport.next_sequence(), "heartbeat")
+
+    @staticmethod
+    def _is_lease(message):
+        """Accept both the JSON `lease` frame and the protobuf `lease_response` body."""
+        return message.get("type") in LEASE_TYPES
+
     def acquire(self, timeout=None):
         if self.leased:
             return True
-        self._send(protocol.json_lease("acquire"))
-        message = self.recv_until(lambda msg: msg.get("type") == "lease", timeout=timeout)
+        self._send(self._lease_message("acquire"))
+        message = self.recv_until(self._is_lease, timeout=timeout)
         status = str(message.get("status", "")).lower()
         if message.get("code") == "CONTROL_STOPPED" or status == "stopped":
             self.stop_latched = True
@@ -182,10 +209,10 @@ class Session:
         if not self.leased:
             return True
         self._stop_heartbeat.set()
-        self._send(protocol.json_lease("release"))
+        self._send(self._lease_message("release"))
         if wait:
             try:
-                self.recv_until(lambda msg: msg.get("type") == "lease", timeout=2.0)
+                self.recv_until(self._is_lease, timeout=2.0)
             except (TimeoutError, TransportError):
                 pass
         self.leased = False
@@ -197,7 +224,7 @@ class Session:
             if self._stop_heartbeat.is_set() or not self.leased or self._closed:
                 continue
             try:
-                self._send(protocol.json_heartbeat())
+                self._send(self._heartbeat_message())
             except Exception as exc:
                 self.last_error = "heartbeat failed: {}".format(exc)
                 break
@@ -288,6 +315,6 @@ class Session:
         return self.recv_until(lambda msg: msg.get("type") == "reset_response", timeout=2.0)
 
     # -- command dispatch ----------------------------------------------
-    def dispatch(self, text):
+    def dispatch(self, text, out=None):
         from .commands import dispatch_text
-        return dispatch_text(self, text)
+        return dispatch_text(self, text, out=out)

@@ -60,7 +60,7 @@
 - 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` frames with subprotocol `roboparty.v2.proto`.
 - 🔏 **Fail-closed security** — Bearer token in headers only, mandatory TLS SPKI pin for remote hosts, hostname verification always on, no trust-all fallback.
 - 🎮 **Shared session** — one-shot commands and the TUI share `Session`: lease ownership, background heartbeat (`1s`), input refresh (`20Hz`) and a telemetry buffer.
-- 🛑 **Explicit stop semantics** — `estop` latches a software stop; `estop-clear` clears it and reacquires control. `reset` is admin-only and is *not* an emergency stop.
+- 🛑 **Explicit stop semantics** — `estop` latches a software stop; `estop-clear` clears it (the TUI reacquires control, one-shot commands must run `lease acquire` again). `move stop` is never gated on the lease. `reset` is admin-only and is *not* an emergency stop.
 - 📦 **Board SDK wrappers** — `board motors|imu|motion|set-zero` call upstream `roboparty_example` scripts under `/opt/roboparty/sample`; hardware drivers are never reimplemented.
 - 🧪 **Protocol tests** — unit tests cover JSON/proto builders, lease/heartbeat/release ordering, error codes, CLI dispatch and TUI key handling.
 
@@ -134,10 +134,8 @@ export ROBOPARTY_HOST='127.0.0.1'
 roboparty health
 roboparty identity
 
-# 4. acquire, move, release
-roboparty lease acquire
+# 4. move (one-shot commands take and drop the lease themselves)
 roboparty move forward --duration 1 --speed 0.6
-roboparty lease release
 
 # 5. enter the interactive TUI
 roboparty
@@ -146,6 +144,8 @@ roboparty
 > For a remote robot, omitting `--tls-pin` is a hard failure. Self-signed certificates additionally require `--ca-cert /path/to/tls.crt`.
 >
 > Plain `ws://` is only permitted with `--insecure-local` on a loopback host. Tokens are never placed in URLs.
+>
+> A one-shot `lease acquire` cannot outlive its process, so it cannot be followed by a separate `move` command. Hold a lease across commands with the TUI, or from Python with `with Session(config).open(acquire=True)`.
 
 <div align="right">
 
@@ -268,7 +268,16 @@ roboparty identity
 TERM=xterm-256color roboparty  # help → lease acquire → move forward → exit
 ```
 
-Smoke-test without hardware using the upstream mock server: `scripts/dev_run.sh --mock --port 9000`.
+Smoke-test without hardware: start the bundled mock server in one shell and point the CLI at it.
+
+```bash
+scripts/dev_run.sh --mock --port 9000
+# in another shell (loopback needs no pin, plain ws:// needs --insecure-local)
+roboparty --insecure-local --token dev health
+roboparty --insecure-local --token dev move forward --duration 1
+```
+
+> The mock speaks the JSON transport only. Protobuf smoke tests need the real `roboparty_rp_server` plus `roboparty-proto`.
 
 ### 4. Production deployment
 
@@ -287,7 +296,7 @@ export ROBOPARTY_TRANSPORT='proto'
 
 ### 5. Client state & identity
 
-`GET /identity` is fetched once per `Config` and cached. It returns `serial`, `model`, `machineId` and `spkiSha256` / `tlsSpkiSha256`. The CLI compares the expected pin before opening any WebSocket.
+`GET /identity` is fetched once per `Config` and cached. It returns `serial`, `model`, `machineId` and `spkiSha256` / `tlsSpkiSha256`. The CLI pins the peer certificate's SPKI during the TLS handshake and additionally compares the identity fields before opening any WebSocket.
 
 ```bash
 roboparty identity --json
@@ -299,7 +308,7 @@ roboparty identity --json
 
 #### Verifying the pin
 
-The SSL context uses `ssl.create_default_context()` with `check_hostname=True`; `--ca-cert` adds a self-signed trust anchor. There is no trust-all mode.
+The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` adds a self-signed trust anchor and there is no trust-all mode. When a pin is configured the context also verifies the peer certificate after the handshake: it hashes the certificate's `subjectPublicKeyInfo` and aborts with exit code `3` unless it matches the pin. The `/identity` field comparison is an additional consistency check, not the authority.
 
 #### Local loopback debug
 
@@ -340,7 +349,7 @@ The SSL context uses `ssl.create_default_context()` with `check_hostname=True`; 
 
 | Command | Effect |
 |---|---|
-| `scripts/dev_run.sh --mock --port 9000` | Start the rp_server mock path for offline protocol checks. |
+| `scripts/dev_run.sh --mock --port 9000` | Start the bundled mock rp_server for offline protocol checks (JSON transport). |
 | `roboparty health && roboparty identity` | Verify HTTP discovery and TLS pin resolution. |
 | `TERM=xterm-256color roboparty` | Manually exercise TUI history, jog, estop and lease release. |
 | `roboparty --transport proto policy start --name walk` | Verify protobuf-only commands when the wheel is installed. |
@@ -375,8 +384,10 @@ Two endpoints are supported; they are selected by `--transport`.
 
 | Endpoint | Frames | Commands | Notes |
 |---|---|---|---|
-| `/ws-json` | text JSON | `control`, `lease.*`, `stop`, `skill_action`, telemetry | Default; no protobuf dependency. |
-| `/ws` | binary `Envelope` | control, `Query`, `PolicyCommand`, `StopRequest`, `reset` | Requires `roboparty_proto` and subprotocol `roboparty.v2.proto`. |
+| `/ws-json` | text JSON | `control`, `lease.*`, `stop`, telemetry | Default; no protobuf dependency. |
+| `/ws` | binary `Envelope` | `control`, `button`, `lease_command`, `stop`, `policy_command`, `reset` | Requires `roboparty_proto` and subprotocol `roboparty.v2.proto`. |
+
+> Echoed `conn` / `query` frames are decoded but never sent by the CLI.
 
 > The `websockets` 10.x `extra_headers` and 11+ `additional_headers` spellings are handled by a shim in `transport.py`.
 
@@ -404,7 +415,7 @@ Loss of lease or a stop latch is never silently repaired:
 
 - `CONTROL_BUSY` → exit code `4`; another controller owns the robot.
 - `CONTROL_STOPPED` → exit code `5`; run `roboparty estop-clear`, then acquire again.
-- Disconnect → threads stop, neutral frame is sent, lease is released; reconnect does **not** resume control.
+- Disconnect → threads stop; `Session.close()` *attempts* a neutral frame and a lease release, and prints a warning when the link is already gone. Reconnect does **not** resume control.
 
 > The TUI shows lease state and the last error in the status bar; it never steals a lease or auto-clears a latch.
 
@@ -421,8 +432,8 @@ Binary mode builds `Envelope` messages with `header.timestamp_ms`, `header.seque
 | Body | CLI use |
 |---|---|
 | `control` / `button` | joystick and button frames. |
-| `lease_command` | alternate protobuf lease path. |
-| `query` | `conn` / `sysinfo` / `policy` / `errors`. |
+| `lease_command` | `lease acquire` / `release` / heartbeat on binary `/ws`. |
+| `query` | decoded only; the CLI uses HTTP discovery instead. |
 | `policy_command` | `policy start` / `stop`. |
 | `stop` | latched software stop and clear. |
 | `reset` | admin-only motor error clear. |
@@ -465,19 +476,9 @@ This repository ships the Python client. Other language clients are maintained u
 Every example follows the same flow:
 
 1. **one-shot** — `roboparty health` / `roboparty identity`
-2. **own the robot** — `roboparty lease acquire`
+2. **own the robot** — `with Session(config).open(acquire=True)` or the TUI; one-shot CLI commands take and drop the lease per invocation
 3. **act and observe** — `move` / `button` / `telemetry`
-4. **release** — `lease release` or exit the TUI
-
-### Memory backends: cloud / local / both
-
-There is no persistent memory backend in this CLI.
-
-| Backend | Storage | Notes |
-|---|---|---|
-| `cloud` | n/a | The server owns policy/state; the CLI holds only a live lease. |
-| `local` | in-memory `Session.telemetry` | Lost on exit by design. |
-| `both` | n/a | Not applicable. |
+4. **release** — `lease release`, exit the context manager, or exit the TUI
 
 ### Python
 
@@ -505,25 +506,9 @@ except CliError as exc:
     print("exit code:", exc.exit_code)
 ```
 
-### TypeScript
+### Other languages
 
-Not shipped here; use the upstream RoboParty web example against `/ws-json`.
-
-### Rust (cloud client)
-
-Not shipped here; use the `roboparty.v1` proto contract directly.
-
-### Swift (cloud client)
-
-Not shipped here.
-
-### Kotlin (cloud client)
-
-See `roboparty_android` for the native client counterpart.
-
-#### Building the Android AAR
-
-Out of scope for `roboparty_cli`; build it in the Android workspace.
+Clients in other languages are maintained upstream and follow the same protocol contract; they are not part of this repository.
 
 <div align="right">
 
@@ -534,7 +519,7 @@ Out of scope for `roboparty_cli`; build it in the Android workspace.
 ## 🔏 Trust store security
 
 - **Python client** — relies on the host `ca-certificates` plus an optional `--ca-cert` trust anchor; it bundles no trust store.
-- **TLS pin** — `tlsSpkiSha256` from pairing is authoritative; a mismatch aborts before control frames.
+- **TLS pin** — `tlsSpkiSha256` from pairing is pinned to the peer certificate's SPKI at the TLS layer; a mismatch aborts with exit code `3` before any control frame. The `/identity` field is only a secondary consistency check.
 - **Tokens** — headers only; never in URLs, logs or `README` examples.
 
 ```bash

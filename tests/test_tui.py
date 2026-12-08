@@ -151,6 +151,21 @@ def test_line_editor_history_backspace_and_tab_completion():
     assert editor.handle_key(object()) is None
 
 
+def test_real_session_dispatch_contract_matches_tui_calls():
+    """The TUI passes `out=`; guard the real Session signature, not a wider double."""
+    from roboparty_cli.session import Session
+
+    session = Session(Config())
+    app = TuiApp(Config(), session)
+    assert session.output == app.append_log
+
+    assert session.dispatch("help") == 0
+    assert any("commands:" in line for line in app.log)
+
+    assert session.dispatch("lease status", out=app.append_log) == 0
+    assert any("released" in line for line in app.log)
+
+
 def test_tui_initial_error_log_trim_and_key_handling():
     session = FakeSession()
     app = TuiApp(session.config, session, initial_error="busy")

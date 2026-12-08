@@ -60,7 +60,7 @@
 - 🧩 **双传输路径** — `/ws-json` 使用兼容 `json_gateway.py` 的文本 JSON 帧；`/ws` 使用带子协议 `roboparty.v2.proto` 的 `roboparty.v1` `Envelope` 二进制帧。
 - 🔏 **Fail-closed 安全** — Bearer token 只放 header；远程主机强制 TLS SPKI pin；始终校验主机名；没有 trust-all 回退。
 - 🎮 **共享会话** — 一次性命令与 TUI 共用 `Session`：租约所有权、后台心跳（`1s`）、输入刷新（`20Hz`）与遥测缓冲。
-- 🛑 **显式停止语义** — `estop` 锁存软件停止；`estop-clear` 清除锁存并重新获取控制。`reset` 仅 admin 可用，且*不是*急停。
+- 🛑 **显式停止语义** — `estop` 锁存软件停止；`estop-clear` 清除锁存（TUI 内会自动重获控制，一次性命令需再次 `lease acquire`）。`move stop` 不受租约门禁。`reset` 仅 admin 可用，且*不是*急停。
 - 📦 **板端 SDK 包装** — `board motors|imu|motion|set-zero` 调用 `/opt/roboparty/sample` 下的上游 `roboparty_example` 脚本，不重复实现硬件驱动。
 - 🧪 **协议测试** — 单测覆盖 JSON/proto 构造器、租约/心跳/释放顺序、错误码、CLI 分派与 TUI 按键处理。
 
@@ -134,10 +134,8 @@ export ROBOPARTY_HOST='127.0.0.1'
 roboparty health
 roboparty identity
 
-# 4. 获取租约、移动、释放
-roboparty lease acquire
+# 4. 移动（一次性命令自行获取并释放租约）
 roboparty move forward --duration 1 --speed 0.6
-roboparty lease release
 
 # 5. 进入交互 TUI
 roboparty
@@ -146,6 +144,8 @@ roboparty
 > 远程机器人若省略 `--tls-pin` 会直接失败。自签证书还需要 `--ca-cert /path/to/tls.crt`。
 >
 > 明文 `ws://` 只允许在 loopback 上通过 `--insecure-local` 使用。Token 绝不出现在 URL 中。
+>
+> 一次性 `lease acquire` 无法跨进程保持租约，因此不能接一条独立的 `move` 命令。需要跨命令持租约时请使用 TUI，或在 Python 中 `with Session(config).open(acquire=True)`。
 
 <div align="right">
 
@@ -268,7 +268,16 @@ roboparty identity
 TERM=xterm-256color roboparty  # help → lease acquire → move forward → exit
 ```
 
-可用上游 mock 服务做无硬件冒烟测试：`scripts/dev_run.sh --mock --port 9000`。
+无硬件冒烟测试：在一个终端启动自带 mock 服务，另一个终端把 CLI 指向它。
+
+```bash
+scripts/dev_run.sh --mock --port 9000
+# 另开一个终端（loopback 免 pin，明文 ws:// 需要 --insecure-local）
+roboparty --insecure-local --token dev health
+roboparty --insecure-local --token dev move forward --duration 1
+```
+
+> mock 只实现 JSON 传输；proto 冒烟仍需要真实的 `roboparty_rp_server` 与 `roboparty-proto`。
 
 ### 4. Production deployment
 
@@ -287,7 +296,7 @@ export ROBOPARTY_TRANSPORT='proto'
 
 ### 5. Client state & identity
 
-`GET /identity` 每个 `Config` 只拉取一次并缓存，返回 `serial`、`model`、`machineId` 及 `spkiSha256` / `tlsSpkiSha256`。CLI 在打开任何 WebSocket 前先比对 pin。
+`GET /identity` 每个 `Config` 只拉取一次并缓存，返回 `serial`、`model`、`machineId` 及 `spkiSha256` / `tlsSpkiSha256`。CLI 在 TLS 握手阶段把 pin 绑定到对端证书的 SPKI，并在打开任何 WebSocket 前额外比对 identity 字段。
 
 ```bash
 roboparty identity --json
@@ -299,7 +308,7 @@ roboparty identity --json
 
 #### Verifying the pin
 
-SSL 上下文使用 `ssl.create_default_context()` 且 `check_hostname=True`；`--ca-cert` 增加自签信任锚。不存在 trust-all 模式。
+SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增加自签信任锚，不存在 trust-all 模式。配置了 pin 时，上下文会在握手后校验对端证书：对证书的 `subjectPublicKeyInfo` 取哈希，与 pin 不一致即以退出码 `3` 中止。`/identity` 字段比对只是附加一致性检查，不是权威依据。
 
 #### Local loopback debug
 
@@ -340,7 +349,7 @@ SSL 上下文使用 `ssl.create_default_context()` 且 `check_hostname=True`；`
 
 | 命令 | 效果 |
 |---|---|
-| `scripts/dev_run.sh --mock --port 9000` | 启动 rp_server mock 路径做离线协议检查。 |
+| `scripts/dev_run.sh --mock --port 9000` | 启动自带 mock rp_server 做离线协议检查（JSON 传输）。 |
 | `roboparty health && roboparty identity` | 验证 HTTP 发现与 TLS pin 解析。 |
 | `TERM=xterm-256color roboparty` | 手动验证 TUI 历史、点动、急停与租约释放。 |
 | `roboparty --transport proto policy start --name walk` | wheel 安装后验证 protobuf 专用命令。 |
@@ -375,8 +384,10 @@ SSL 上下文使用 `ssl.create_default_context()` 且 `check_hostname=True`；`
 
 | 端点 | 帧 | 命令 | 说明 |
 |---|---|---|---|
-| `/ws-json` | 文本 JSON | `control`、`lease.*`、`stop`、`skill_action`、遥测 | 默认路径，无 protobuf 依赖。 |
-| `/ws` | 二进制 `Envelope` | control、`Query`、`PolicyCommand`、`StopRequest`、`reset` | 需要 `roboparty_proto` 和子协议 `roboparty.v2.proto`。 |
+| `/ws-json` | 文本 JSON | `control`、`lease.*`、`stop`、遥测 | 默认路径，无 protobuf 依赖。 |
+| `/ws` | 二进制 `Envelope` | `control`、`button`、`lease_command`、`stop`、`policy_command`、`reset` | 需要 `roboparty_proto` 和子协议 `roboparty.v2.proto`。 |
+
+> 服务端回传的 `conn` / `query` 帧会被解码，但 CLI 从不发送它们。
 
 > `websockets` 10.x 的 `extra_headers` 与 11+ 的 `additional_headers` 由 `transport.py` 中的兼容层处理。
 
@@ -404,7 +415,7 @@ SSL 上下文使用 `ssl.create_default_context()` 且 `check_hostname=True`；`
 
 - `CONTROL_BUSY` → 退出码 `4`；其它控制器持有机器人。
 - `CONTROL_STOPPED` → 退出码 `5`；先执行 `roboparty estop-clear`，再重新获取。
-- 断连 → 线程停止、发送中立帧、释放租约；重连**不会**自动恢复控制。
+- 断连 → 线程停止；`Session.close()` 会**尝试**发送中立帧并释放租约，链路已断时打印告警。重连**不会**自动恢复控制。
 
 > TUI 在状态栏显示租约状态与最近错误；不会抢占租约，也不会自动清除锁存。
 
@@ -421,8 +432,8 @@ SSL 上下文使用 `ssl.create_default_context()` 且 `check_hostname=True`；`
 | Body | CLI 用途 |
 |---|---|
 | `control` / `button` | 摇杆与按钮帧。 |
-| `lease_command` | 备用 protobuf 租约路径。 |
-| `query` | `conn` / `sysinfo` / `policy` / `errors`。 |
+| `lease_command` | 二进制 `/ws` 上的 `lease acquire` / `release` / 心跳。 |
+| `query` | 仅解码；CLI 改用 HTTP 发现接口。 |
 | `policy_command` | `policy start` / `stop`。 |
 | `stop` | 锁存软件停止与清除。 |
 | `reset` | 仅 admin 的电机错误清除。 |
@@ -465,19 +476,9 @@ SSL 上下文使用 `ssl.create_default_context()` 且 `check_hostname=True`；`
 所有示例遵循同一流程：
 
 1. **一次性** — `roboparty health` / `roboparty identity`
-2. **取得所有权** — `roboparty lease acquire`
+2. **取得所有权** — `with Session(config).open(acquire=True)` 或 TUI；一次性 CLI 命令每次调用各自取放租约
 3. **动作与观察** — `move` / `button` / `telemetry`
-4. **释放** — `lease release` 或退出 TUI
-
-### Memory backends: cloud / local / both
-
-本 CLI 没有持久化记忆后端。
-
-| 后端 | 存储 | 说明 |
-|---|---|---|
-| `cloud` | 无 | 服务端持有策略/状态；CLI 只持有实时租约。 |
-| `local` | 内存中的 `Session.telemetry` | 退出即丢失，符合设计。 |
-| `both` | 无 | 不适用。 |
+4. **释放** — `lease release`、退出上下文管理器或退出 TUI
 
 ### Python
 
@@ -505,25 +506,9 @@ except CliError as exc:
     print("exit code:", exc.exit_code)
 ```
 
-### TypeScript
+### 其它语言
 
-本仓库不提供；请使用上游 RoboParty web 示例访问 `/ws-json`。
-
-### Rust (cloud client)
-
-本仓库不提供；请直接使用 `roboparty.v1` proto 契约。
-
-### Swift (cloud client)
-
-本仓库不提供。
-
-### Kotlin (cloud client)
-
-原生客户端对应仓库见 `roboparty_android`。
-
-#### Building the Android AAR
-
-不属于 `roboparty_cli` 范围；请在 Android 工作区构建。
+其它语言客户端由上游维护并遵循同一协议契约，不在本仓库内。
 
 <div align="right">
 
@@ -534,7 +519,7 @@ except CliError as exc:
 ## 🔏 信任存储安全
 
 - **Python 客户端** — 依赖宿主机 `ca-certificates` 及可选的 `--ca-cert` 信任锚；不内置信任存储。
-- **TLS pin** — 配对得到的 `tlsSpkiSha256` 是权威值；不匹配会在控制帧发出前中止。
+- **TLS pin** — 配对得到的 `tlsSpkiSha256` 在 TLS 层绑定到对端证书 SPKI；不匹配以退出码 `3` 在控制帧发出前中止。`/identity` 字段只是附加一致性检查。
 - **Token** — 只放 header；绝不进入 URL、日志或 `README` 示例。
 
 ```bash

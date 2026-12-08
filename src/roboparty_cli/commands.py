@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 from . import auth, protocol
 from .config import Config
-from .errors import BoardSdkError, CliError, ProtoDependencyError, TransportError
+from .errors import BoardSdkError, LeaseError, TransportError, UsageError
 from .session import Session
 
 COMMAND_TREE = {
@@ -66,10 +66,17 @@ class CommandContext:
             self.out(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
-def build_parser():
+class _TuiParser(argparse.ArgumentParser):
+    """Argument parser that reports errors instead of killing the interactive process."""
+
+    def error(self, message):
+        raise UsageError(message)
+
+
+def build_parser(parser_class=argparse.ArgumentParser):
     from . import __version__
 
-    parser = argparse.ArgumentParser(prog="roboparty", description=(
+    parser = parser_class(prog="roboparty", description=(
         "Control a RoboParty ROBOTO ORIGIN robot. Run without arguments for the interactive TUI."))
     parser.add_argument("--version", action="version", version="roboparty {}".format(__version__))
     parser.add_argument("--host", help="robot host (default 127.0.0.1)")
@@ -155,16 +162,28 @@ def _command_http(ctx, path, label):
     return 0
 
 
+def _telemetry_key(kind, message):
+    """Deduplicate frames by sequence when present, otherwise by payload."""
+    if message.get("timestamp") is not None or message.get("sequence") is not None:
+        return (kind, message.get("timestamp"), message.get("sequence"))
+    return (kind, json.dumps(message, sort_keys=True, default=str))
+
+
 def cmd_telemetry(ctx, args):
     wanted = {item.strip() for item in args.types.split(",") if item.strip()}
     with Session(ctx.config) as session:
+        try:
+            # Servers that only stream to the lease holder would otherwise stay silent.
+            session.acquire()
+        except LeaseError as exc:
+            ctx.err("warning: {}; telemetry may be unavailable".format(exc))
         deadline = time.monotonic() + max(0.1, args.duration)
         seen = set()
         while time.monotonic() < deadline:
             for kind, message in session.telemetry_snapshot().items():
                 if wanted and kind not in wanted:
                     continue
-                stamp = (kind, message.get("timestamp"), message.get("sequence"))
+                stamp = _telemetry_key(kind, message)
                 if stamp in seen:
                     continue
                 seen.add(stamp)
@@ -221,13 +240,15 @@ def cmd_lease(ctx, args):
 
 def cmd_move(ctx, args):
     if args.direction == "stop":
+        # Stopping must never be gated on ownership: another controller may hold the lease.
         if ctx.session is None:
             with Session(ctx.config) as session:
-                session.acquire()
                 session.send_control("stop")
+                ctx.emit({"status": "stopped", "leased": session.leased})
         else:
             ctx.session.stop_jog()
-        ctx.emit({"status": "stopped"})
+            ctx.session.send_control("stop")
+            ctx.emit({"status": "stopped", "leased": ctx.session.leased})
         return 0
     session, owned = _ensure_session(ctx)
     try:
@@ -368,7 +389,11 @@ def dispatch_text(session, text, out=None):
         return 0
     if tokens[0] in ("clear", "exit", "quit"):
         return 0
-    args = build_parser().parse_args(tokens)
+    try:
+        args = build_parser(parser_class=_TuiParser).parse_args(tokens)
+    except SystemExit:
+        # --help / --version inside the TUI would terminate the interactive loop.
+        raise UsageError("command not available in interactive mode: {}".format(tokens[0]))
     if not getattr(args, "command", None):
         raise ValueError("unknown command: {}".format(tokens[0]))
     return dispatch_args(session.config, args, session=session, out=out)

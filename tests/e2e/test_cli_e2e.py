@@ -78,6 +78,16 @@ def test_button_and_enable_sequences(robot):
     assert down_events == ["btn_x", "btn_a", "btn_b"]
 
 
+def test_move_stop_is_not_blocked_by_another_lease_holder(robot):
+    robot.lease_status = "busy"
+    robot.messages.clear()
+    result = run_cli(robot, "move", "stop")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == "stopped"
+    assert not any(message.get("type") == "lease.acquire" for message in robot.messages)
+    assert any(message.get("type") == "control" for message in robot.messages)
+
+
 def test_estop_and_clear_roundtrip(robot):
     stopped = run_cli(robot, "estop")
     assert stopped.returncode == 0, stopped.stderr

@@ -140,6 +140,10 @@ def test_connect_propagates_identity_errors_and_wraps_failures(monkeypatch):
     with pytest.raises(TransportError, match="cannot connect"):
         Transport(local_config()).connect()
 
+    patch_connect(monkeypatch, manager, error=AuthError("TLS pin mismatch"))
+    with pytest.raises(AuthError, match="TLS pin mismatch"):
+        Transport(local_config()).connect()
+
     called = []
     monkeypatch.setattr(transport_module.auth, "verify_identity",
                         lambda *args: called.append(True))

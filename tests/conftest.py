@@ -1,10 +1,8 @@
 """Shared doubles for unit tests and a local fake robot server for e2e tests."""
 
-import json
 import os
 import subprocess
 import sys
-import threading
 import types
 from pathlib import Path
 
@@ -242,28 +240,6 @@ def envelope_for(body):
 # -- e2e harness --------------------------------------------------------
 
 
-class FakeRobot:
-    def __init__(self):
-        self.port = 0
-        self.http_requests = []
-        self.ws_requests = []
-        self.messages = []
-        self.telemetry = False
-        self.lease_status = "acquired"
-        self.stop_status = "stopped"
-
-
-E2E_IDENTITY = {
-    "tlsSpkiSha256": "sha256:AA:BB",
-    "model": "roboto-origin",
-    "features": ["telemetry"],
-}
-E2E_HTTP_BODIES = {
-    "/identity": E2E_IDENTITY,
-    "/health": {"status": "ok", "uptime_s": 12},
-    "/api/status": {"state": "idle", "lease": "released"},
-    "/sysinfo": {"model": "roboto-origin", "version": "1.0"},
-}
 PROXY_ENV = (
     "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
     "ALL_PROXY", "all_proxy",
@@ -277,69 +253,14 @@ ROBOPARTY_ENV = (
 
 @pytest.fixture
 def robot():
+    """Run the shared mock rp_server from the package (same one scripts/dev_run.sh uses)."""
     pytest.importorskip(
         "websockets.sync.server",
         reason="e2e tests require the websockets sync server (websockets >= 11)",
     )
-    from websockets.datastructures import Headers
-    from websockets.http11 import Response
-    from websockets.sync.server import serve
+    from roboparty_cli import mock_server
 
-    machine = FakeRobot()
-
-    def process_request(connection, request):
-        authorization = request.headers.get("Authorization")
-        if request.headers.get("Upgrade", "").lower() == "websocket":
-            machine.ws_requests.append({"path": request.path, "authorization": authorization})
-            return None
-        machine.http_requests.append({"path": request.path, "authorization": authorization})
-        body = json.dumps(E2E_HTTP_BODIES.get(request.path, {"error": "not found"})).encode()
-        status = 200 if request.path in E2E_HTTP_BODIES else 404
-        return Response(
-            status,
-            "OK" if status == 200 else "Not Found",
-            Headers({"Content-Type": "application/json", "Content-Length": str(len(body))}),
-            body,
-        )
-
-    def handler(connection):
-        if machine.telemetry:
-            connection.send(json.dumps({
-                "type": "battery", "timestamp": 1, "sequence": 1,
-                "voltage": 12.0, "current": 0.5, "soc": 80, "temp": 30,
-            }))
-            connection.send(json.dumps({
-                "type": "imu", "timestamp": 1, "sequence": 2,
-                "quat": [1, 0, 0, 0], "ang_vel": [0, 0, 0],
-            }))
-        for raw in connection:
-            try:
-                message = json.loads(raw)
-            except ValueError:
-                continue
-            machine.messages.append(message)
-            kind = message.get("type")
-            response = None
-            if kind == "lease.acquire":
-                response = {"type": "lease", "status": machine.lease_status, "ttl_ms": 5000}
-            elif kind == "lease.release":
-                response = {"type": "lease", "status": "released"}
-            elif kind == "heartbeat":
-                response = {"type": "lease", "status": "heartbeat"}
-            elif kind == "stop":
-                response = {
-                    "type": "stop",
-                    "status": machine.stop_status,
-                    "request_id": message.get("request_id"),
-                    "reason": "operator",
-                }
-            if response is not None:
-                connection.send(json.dumps(response))
-
-    server = serve(handler, "127.0.0.1", 0, process_request=process_request)
-    machine.port = server.socket.getsockname()[1]
-    thread = threading.Thread(target=server.serve_forever, name="fake-robot", daemon=True)
-    thread.start()
+    server, thread, machine = mock_server.serve()
     try:
         yield machine
     finally:
