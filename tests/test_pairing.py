@@ -126,7 +126,8 @@ def test_parse_pairing_uri_rejects_bad_json(blob, message):
     ({"version": 2}, AuthError, "unsupported pairing URI version"),
     ({"code": "12345"}, UsageError, "invalid code"),
     ({"code": 123456}, UsageError, "invalid code"),
-    ({"expiresAt": "soon"}, UsageError, "integer expiresAt"),
+    ({"expiresAt": "soon"}, UsageError, "numeric expiresAt"),
+    ({"expiresAt": True}, UsageError, "numeric expiresAt"),
     ({"expiresAt": 1}, AuthError, "expired"),
     ({"tlsEnabled": False}, AuthError, "without TLS"),
     ({"tlsSpkiSha256": ""}, AuthError, "no TLS SPKI pin"),
@@ -139,6 +140,50 @@ def test_parse_pairing_uri_validates_fields(overrides, error, message):
     uri = signed_uri(key, payload_data(identity, **overrides))
     with pytest.raises(error, match=message):
         pairing.parse_pairing_uri(uri)
+
+
+def test_parse_pairing_uri_accepts_every_expires_at_unit():
+    """rp_server signs float seconds; older fixtures used epoch milliseconds."""
+    key, identity = device()
+
+    seconds = time.time() + 300
+    payload = pairing.parse_pairing_uri(
+        signed_uri(key, payload_data(identity, expiresAt=seconds)))
+    assert payload.expires_at == int(seconds * 1000)
+    # The signed canonical string keeps the wire value untouched.
+    assert json.dumps(seconds) in payload.canonical
+
+    whole_seconds = int(time.time()) + 300
+    payload = pairing.parse_pairing_uri(
+        signed_uri(key, payload_data(identity, expiresAt=whole_seconds)))
+    assert payload.expires_at == whole_seconds * 1000
+    assert '"expiresAt":{}'.format(whole_seconds) in payload.canonical
+
+    milliseconds = seconds * 1000
+    payload = pairing.parse_pairing_uri(
+        signed_uri(key, payload_data(identity, expiresAt=milliseconds)))
+    assert payload.expires_at == int(milliseconds)
+
+
+def test_parse_pairing_uri_rejects_a_non_finite_expires_at():
+    """`1e400` is valid JSON that json.loads turns into inf."""
+    _, identity = device()
+    blob = {
+        "version": 1, "code": "123456", "expiresAt": 0, "tlsEnabled": True,
+        "tlsSpkiSha256": "sha256:AA:BB", "deviceSpkiSha256": identity["deviceSpkiSha256"],
+        "softwareSn": "sn", "serial": "serial", "machineId": "machine",
+        "signature": "c2ln",
+    }
+    raw = json.dumps(blob, separators=(",", ":")).replace('"expiresAt":0', '"expiresAt":1e400')
+    with pytest.raises(UsageError, match="non-finite expiresAt"):
+        pairing.parse_pairing_uri(uri_for_bytes(raw.encode("utf-8")))
+
+
+def test_parse_pairing_uri_rejects_a_past_expiry_in_seconds():
+    key, identity = device()
+    with pytest.raises(AuthError, match="expired"):
+        pairing.parse_pairing_uri(
+            signed_uri(key, payload_data(identity, expiresAt=time.time() - 60)))
 
 
 def test_verify_pairing_payload_accepts_the_device_signature():
@@ -243,6 +288,24 @@ def test_credential_store_roundtrip(tmp_path):
     assert pairing.load_entry(config) is None
     assert pairing.forget_credentials(config) is False
     assert pairing.load_entry(other)["appKeyId"] == "def"
+
+
+def test_stored_tls_pin_reads_the_credential_store(tmp_path):
+    config = Config(host="10.0.0.5", port=9443, pair_file=str(tmp_path / "paired.json"))
+    assert pairing.stored_tls_pin(config) == ""
+    pairing.save_credentials(config, {"appKeyId": "abc"})
+    assert pairing.stored_tls_pin(config) == ""
+    pairing.save_credentials(config, {"appKeyId": "abc", "tlsPin": None})
+    assert pairing.stored_tls_pin(config) == ""
+    pairing.save_credentials(config, {"appKeyId": "abc", "tlsPin": "SHA256:AA:BB"})
+    assert pairing.stored_tls_pin(config) == "aabb"
+
+
+def test_stored_tls_pin_ignores_a_damaged_store(tmp_path):
+    """A broken store must not take down commands that need no credentials."""
+    pair_file = tmp_path / "paired.json"
+    pair_file.write_text("{not json", encoding="utf-8")
+    assert pairing.stored_tls_pin(Config(pair_file=str(pair_file))) == ""
 
 
 def test_credential_store_defaults_and_overrides(tmp_path, monkeypatch):

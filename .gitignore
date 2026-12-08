@@ -7,6 +7,8 @@ __pycache__/
 .mypy_cache/
 build/
 dist/
+proto-src/
+proto-dist/
 *.egg-info/
 htmlcov/
 .venv/

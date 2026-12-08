@@ -14,6 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_config_home(tmp_path, monkeypatch):
+    """Config.from_args reads ~/.config/roboparty/paired.json; keep tests hermetic.
+
+    Only XDG_CONFIG_HOME is redirected: HOME must stay real so subprocesses keep
+    finding user-installed packages (websockets lives in ~/.local).
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config-home"))
+
+
 class EnumValue:
     def __init__(self, name):
         self.name = name
@@ -262,11 +272,13 @@ def robot():
         thread.join(timeout=2)
 
 
-def run_cli(machine, *args, token="e2e-token", pin="sha256:AA:BB", pair_file=None, timeout=15):
+def run_cli(machine, *args, token="e2e-token", pin="sha256:AA:BB", pair_file=None,
+            host="127.0.0.1", transport=None, extra_env=None, timeout=15):
     """Run the installed entry point as a subprocess against the fake robot.
 
     ``token=None`` omits ``--token`` so the CLI has to log in with a paired app
-    key instead; ``pair_file`` points the credential store at a tmp path.
+    key instead; ``pin=None`` omits ``--tls-pin`` so the credential store has to
+    supply it; ``pair_file`` points the credential store at a tmp path.
     """
     environment = os.environ.copy()
     for name in PROXY_ENV + ROBOPARTY_ENV:
@@ -275,11 +287,17 @@ def run_cli(machine, *args, token="e2e-token", pin="sha256:AA:BB", pair_file=Non
     environment["PYTHONUNBUFFERED"] = "1"
     if pair_file is not None:
         environment["ROBOPARTY_PAIR_FILE"] = str(pair_file)
+    if extra_env:
+        environment.update(extra_env)
     command = [
         sys.executable, "-m", "roboparty_cli.cli",
-        "--host", "127.0.0.1", "--port", str(machine.port),
-        "--insecure-local", "--tls-pin", pin,
+        "--host", host, "--port", str(machine.port),
+        "--insecure-local",
     ]
+    if pin is not None:
+        command += ["--tls-pin", pin]
+    if transport is not None:
+        command += ["--transport", transport]
     if token is not None:
         command += ["--token", token]
     command += list(args)
@@ -287,3 +305,15 @@ def run_cli(machine, *args, token="e2e-token", pin="sha256:AA:BB", pair_file=Non
         command, cwd=str(ROOT), env=environment,
         capture_output=True, text=True, timeout=timeout,
     )
+
+
+def fetch_pairing_uri(machine):
+    """Perform README step 1: ``POST /pair/code`` and return its JSON document."""
+    import json
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(
+        "http://127.0.0.1:{}/pair/code".format(machine.port), data=b"", method="POST")
+    with opener.open(request, timeout=5) as response:
+        return json.loads(response.read().decode("utf-8"))

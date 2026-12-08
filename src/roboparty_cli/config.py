@@ -46,6 +46,9 @@ class Config:
     pair_file: Optional[str] = None
     identity: Optional[dict] = field(default=None, repr=False)
     token_expires_at: Optional[float] = field(default=None, repr=False)
+    # True when `token` came from challenge-response, so a reconnect must not
+    # reuse it past its 900s lifetime.
+    paired_login: bool = field(default=False, repr=False)
 
     @classmethod
     def from_args(cls, args, env=None):
@@ -61,7 +64,7 @@ class Config:
         transport = getattr(args, "transport", None) or env.get("ROBOPARTY_TRANSPORT", "json")
         if transport not in ("json", "proto"):
             raise UsageError("--transport must be 'json' or 'proto'")
-        return cls(
+        config = cls(
             host=str(host),
             port=port,
             token=(getattr(args, "token", None) or env.get("RP_SERVICE_TOKEN")
@@ -77,6 +80,14 @@ class Config:
             sample_dir=str(getattr(args, "sample_dir", None) or env.get("ROBOPARTY_SAMPLE_DIR", DEFAULT_SAMPLE_DIR)),
             pair_file=(getattr(args, "pair_file", None) or env.get("ROBOPARTY_PAIR_FILE") or None),
         )
+        if not config.tls_pin:
+            # Pairing already pinned the robot identity; reuse that pin so a
+            # remote host does not need an out-of-band --tls-pin afterwards.
+            # Imported lazily: pairing imports auth, which imports errors only.
+            from . import pairing
+
+            config.tls_pin = pairing.stored_tls_pin(config) or None
+        return config
 
     @property
     def loopback(self):

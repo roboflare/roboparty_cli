@@ -46,6 +46,30 @@ jobs:
       - name: Run e2e tests
         run: python -m pytest -q -m e2e
 
+  proto:
+    name: proto contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[test]' 'websockets>=11'
+      # Build the wheel from the same pinned commit the release ships, so PRs
+      # exercise the authoritative schema instead of the test doubles.
+      - name: Build roboparty_proto wheel
+        run: bash scripts/fetch_proto_wheel.sh
+      - name: Install the authoritative bindings
+        run: |
+          python -m pip install --no-deps proto-dist/*.whl
+          python -m pip install "protobuf>=4.21,<5"
+      - name: Run proto contract and proto e2e tests
+        run: python -m pytest -q -m proto
+
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -63,6 +87,8 @@ jobs:
         run: ruff check .
       - name: Shellcheck
         run: shellcheck scripts/*.sh
+      - name: README parity
+        run: python3 scripts/check_readme_parity.py
 
   version:
     name: version consistency

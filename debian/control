@@ -8,17 +8,17 @@ Standards-Version: 4.6.0
 Package: roboparty-cli
 Architecture: all
 Depends: python3, python3-websockets (>= 10), python3-cryptography, ${misc:Depends}
-Suggests: python3-protobuf
+Recommends: python3-protobuf (>= 4.21)
 Description: Python CLI and TUI for RoboParty ROBOTO ORIGIN robots
  Provides authenticated JSON/protobuf control of roboparty_rp_server,
  including telemetry, movement, safety commands and an interactive curses
  interface for RK3588/RDK based robots.
  .
- The JSON transport works out of the box. The protobuf transport additionally
- requires the roboparty_proto wheel, which is not published on PyPI and is not
- shipped in this package: install the wheel attached to the roboparty-cli
- release (built with roboparty_rp_server's scripts/build_proto_wheel.py)
- alongside this package.
+ The JSON transport works out of the box. This package ships the
+ roboparty_proto bindings, so protobuf mode (policy/reset and binary control
+ frames) only needs a protobuf runtime >= 4.21, pulled in through the
+ Recommends. Distributions that still ship protobuf 3.x cannot import the
+ bindings; JSON transport and pairing keep working there.
  .
  Pairing stores the app private key in ~/.config/roboparty/paired.json with
  mode 0600, and exchanges it for a short-lived JWT through the server's

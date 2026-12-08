@@ -1,3 +1,34 @@
+roboparty-cli (0.6.0-1) unstable; urgency=medium
+
+  * Pairing works against a real robot again. `POST /pair/code` signs
+    `time.time() + ttl`, i.e. float seconds; the URI parser now accepts seconds
+    or milliseconds, and still verifies the signature over the value as
+    received. Previously every real pairing URI was rejected with exit 2.
+  * The pin recorded while pairing is now reused: commands for that host:port
+    fall back to `tlsPin`, so a paired remote robot needs neither `--tls-pin`
+    nor a service token.
+  * `policy start` and `reset` acquire the lease before dispatching (the server
+    only runs commands for the lease holder); `policy stop` stays ungated so it
+    works while another controller owns the robot. `LEASE_REQUIRED` now maps to
+    the lease exit code 4 instead of a transport error.
+  * The TUI re-authenticates and reconnects when the 900s app JWT expires, and
+    re-acquires the lease when it still can. A login now caches /identity, so
+    the "no TLS pin configured" warning is printed once instead of twice.
+  * The Debian package ships the roboparty_proto bindings, so protobuf mode
+    only needs python3-protobuf (>= 4.21, Recommends). Source installs keep
+    using the wheel attached to each release.
+  * Release notes are generated from this changelog, and the release job
+    refuses to publish an empty body.
+  * The bundled mock now serves `POST /pair/code` with a server-shaped payload
+    and applies the server's lease rules to policy/reset. New `-m proto`
+    contract and e2e tests run against the authoritative roboparty.v1 bindings
+    in CI, instead of the repository's own wire-format doubles.
+  * Known limits: a reconnect can lose the lease to another controller, and
+    distributions whose protobuf runtime is older than 4.21 must stay on the
+    JSON transport.
+
+ -- lemonjia <angersax@sina.com>  Tue, 08 Dec 2026 19:43:47 +0800
+
 roboparty-cli (0.5.0-1) unstable; urgency=medium
 
   * Bump version to 0.5.0 across __init__.py, pyproject.toml and this

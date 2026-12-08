@@ -157,6 +157,30 @@ def test_challenge_login_propagates_transport_errors(transport, tmp_path):
         app_auth.challenge_login(login_config(tmp_path), entry)
 
 
+def test_challenge_login_caches_the_identity_on_the_caller_config(
+        transport, tmp_path, monkeypatch):
+    """The caller's transport must not fetch /identity (and warn) a second time."""
+    _, entry = credentials()
+    transport.script = [
+        {"type": "challenge", "challenge_code": "abc"},
+        {"type": "auth_result", "ok": True, "token": "jwt"},
+    ]
+
+    def connect(self):
+        self.config.identity = {"tlsSpkiSha256": "sha256:AA:BB"}
+        return self
+
+    monkeypatch.setattr(transport, "connect", connect)
+    config = login_config(tmp_path)
+    app_auth.challenge_login(config, entry)
+    assert config.identity == {"tlsSpkiSha256": "sha256:AA:BB"}
+
+    cached = login_config(tmp_path)
+    cached.identity = {"cached": True}
+    app_auth.challenge_login(cached, entry)
+    assert cached.identity == {"cached": True}
+
+
 def test_ensure_token_prefers_an_explicit_token(monkeypatch, transport):
     def explode(config):
         raise AssertionError("must not read credentials when a token is set")
@@ -183,6 +207,7 @@ def test_ensure_token_logs_in_and_caches_the_jwt(transport, tmp_path):
     assert auth.ensure_token(config) == "jwt"
     assert config.token == "jwt"
     assert config.token_expires_at == 99.0
+    assert config.paired_login is True
     # A second call short-circuits on the cached token.
     assert auth.ensure_token(config) == "jwt"
     assert len(transport.instances) == 1

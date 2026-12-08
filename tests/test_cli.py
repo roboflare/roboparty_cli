@@ -7,7 +7,7 @@ from argparse import Namespace
 
 import pytest
 
-from roboparty_cli import auth, cli, commands
+from roboparty_cli import auth, cli, commands, pairing
 from roboparty_cli import tui as tui_module
 from roboparty_cli.config import Config
 from roboparty_cli.errors import AuthError, TransportError, UsageError
@@ -56,6 +56,34 @@ def test_config_env_fallback_and_insecure_local_scope(monkeypatch):
     config.insecure_local = True
     with pytest.raises(UsageError):
         _ = config.scheme
+
+
+def test_config_falls_back_to_the_stored_tls_pin(tmp_path):
+    """Pairing pinned the identity on disk; a remote host must not need --tls-pin."""
+    pair_file = tmp_path / "paired.json"
+    args = Namespace(
+        host="192.0.2.10", port=9443, token=None, tls_pin=None, ca_cert=None,
+        transport=None, timeout=None, json_output=False, verbose=False,
+        insecure_local=False, device_id=None, sample_dir=None,
+        pair_file=str(pair_file),
+    )
+    assert Config.from_args(args).tls_pin is None
+
+    stored = Config(host="192.0.2.10", port=9443, pair_file=str(pair_file))
+    pairing.save_credentials(stored, {"appKeyId": "abc"})
+    assert Config.from_args(args).tls_pin is None
+
+    pairing.save_credentials(stored, {"appKeyId": "abc", "tlsPin": "SHA256:AA:BB"})
+    assert Config.from_args(args).tls_pin == "aabb"
+
+    # An explicit pin always wins over the stored one.
+    args.tls_pin = "SHA256:CC:DD"
+    assert Config.from_args(args).tls_pin == "SHA256:CC:DD"
+
+    # A damaged store behaves like "no stored pin" for public commands.
+    args.tls_pin = None
+    pair_file.write_text("{broken", encoding="utf-8")
+    assert Config.from_args(args).tls_pin is None
 
 
 def test_pair_parser_wires_pair_file_and_subcommand_options(monkeypatch):

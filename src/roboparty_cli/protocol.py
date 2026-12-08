@@ -139,10 +139,12 @@ def _pb2():
         from roboparty.v1 import commands_pb2, envelope_pb2
     except ImportError as exc:
         raise ProtoDependencyError(
-            "protobuf mode requires the roboparty_proto wheel, which is not published "
-            "on PyPI: install the roboparty_proto-*.whl attached to the roboparty-cli "
-            "release (or build it with roboparty_rp_server's build_proto_wheel.py), then "
-            "use the '.[proto]' extra. The Debian package does not ship these bindings."
+            "protobuf mode needs the roboparty_proto bindings plus a protobuf "
+            "runtime >= 4.21. The Debian package ships the bindings; install "
+            "python3-protobuf (>= 4.21) there. Everywhere else install the "
+            "roboparty_proto-*.whl attached to the roboparty-cli release (or "
+            "build it with roboparty_rp_server's build_proto_wheel.py) and use "
+            "the '.[proto]' extra."
         ) from exc
     return commands_pb2, envelope_pb2
 
@@ -252,7 +254,8 @@ def decode_envelope(raw):
             reason=env.stop_ack.reason,
         )
     elif body == "button_ack":
-        result.update(id=env.button_ack.id, status=env.button_ack.status)
+        # ResponseStatus is an enum on the wire; expose its descriptor name.
+        result.update(id=env.button_ack.id, status=_enum_name(env.button_ack, "status"))
     elif body == "conn":
         result.update(
             connected=env.conn.connected,

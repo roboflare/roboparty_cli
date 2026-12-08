@@ -418,7 +418,8 @@ def test_jog_and_move_paths(monkeypatch):
         session.start_jog("diagonal")
 
     session.move("forward", 0.01, speed=0.5)
-    wait_for(lambda: session._jog_thread is not None and not session._jog_thread.is_alive())
+    wait_for(lambda: session._jog_thread is not None and not session._jog_thread.is_alive(),
+             timeout=2.0)
     controls = [message for message in session.transport.sent if message.get("type") == "control"]
     assert controls and controls[-1]["right_stick_y"] == 0.0
 
@@ -433,6 +434,90 @@ def test_jog_and_move_paths(monkeypatch):
         patch.setattr(session, "start_jog", lambda direction, speed=1.0: None)
         session.move("forward", 0.001)
     session.close()
+
+
+def test_reconnect_discards_a_paired_jwt_and_reacquires_the_lease(monkeypatch):
+    """A 900s app-key JWT must never be replayed after a reconnect."""
+    config = Config()
+    config.token = "paired-jwt"
+    config.paired_login = True
+    session_ref = {}
+    created = []
+
+    class ResponderTransport(FakeTransport):
+        def __init__(self, config, verify_identity=True):
+            super().__init__(config, verify_identity)
+            self.on_send = lambda message, transport: json_lease_responder(
+                session_ref["session"])(message, transport)
+            created.append(self)
+
+    monkeypatch.setattr(session_module, "Transport", ResponderTransport)
+    session = session_module.Session(config)
+    session_ref["session"] = session
+    session.open(acquire=True)
+    assert session.leased is True
+
+    tokens = []
+
+    def ensure_token(current):
+        tokens.append(current.token)
+        current.token = "fresh-jwt"
+        current.paired_login = True
+
+    monkeypatch.setattr(session_module.auth, "ensure_token", ensure_token)
+    wait_for(lambda: session.disconnected)
+    first = session.transport
+    session.reconnect()
+
+    assert first.closed is True
+    assert tokens == [None]
+    assert config.token == "fresh-jwt"
+    assert session.leased is True
+    assert len(created) == 2
+    session.close()
+
+
+def test_reconnect_keeps_an_explicit_service_token(monkeypatch):
+    config = Config()
+    config.token = "service-token"
+    session = make_session(monkeypatch, config)
+    session.transport.recv = lambda timeout=None: time.sleep(0.01)
+    session.open()
+    # A failed close and a live receiver must not stop the reconnect.
+    session.transport.close = lambda: (_ for _ in ()).throw(OSError("close failed"))
+
+    seen = []
+
+    def ensure_token(current):
+        seen.append(current.token)
+        return current.token
+
+    monkeypatch.setattr(session_module.auth, "ensure_token", ensure_token)
+    session.reconnect()
+
+    assert seen == ["service-token"]
+    assert session.leased is False
+    session.close()
+
+
+def test_reconnect_refuses_a_closed_session_and_propagates_failures(monkeypatch):
+    session = make_session(monkeypatch)
+    assert session.disconnected is False
+    session._closed = True
+    with pytest.raises(TransportError, match="session is closed"):
+        session.reconnect()
+
+    opened = make_session(monkeypatch)
+    opened.open()
+
+    class BrokenTransport(FakeTransport):
+        def connect(self):
+            raise TransportError("cannot connect")
+
+    monkeypatch.setattr(session_module, "Transport", BrokenTransport)
+    monkeypatch.setattr(session_module.auth, "ensure_token", lambda config: None)
+    with pytest.raises(TransportError, match="cannot connect"):
+        opened.reconnect()
 
 
 def test_stop_policy_reset_and_dispatch(monkeypatch, fake_pb2):

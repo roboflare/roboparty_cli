@@ -13,6 +13,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import math
 import os
 import tempfile
 import time
@@ -32,6 +33,10 @@ PAIRING_SCHEME = "roboparty://pair"
 PAIR_REGISTER_PATH = "/pair/register"
 MAX_PAYLOAD_BYTES = 8192
 CODE_LENGTH = 6
+
+# rp_server signs time.time() + ttl (float seconds), while the repository's own
+# fixtures used epoch milliseconds. Anything below this is treated as seconds.
+EXPIRY_SECONDS_MAX = 100_000_000_000
 
 # Exactly the keys the robot signs, in the order json.dumps(sort_keys=True) emits.
 SIGNED_KEYS = (
@@ -60,6 +65,7 @@ class PairingPayload:
     """A decoded and validated pairing URI payload."""
 
     code: str
+    # Epoch milliseconds, normalised from the wire value (seconds or millis).
     expires_at: int
     tls_spki_sha256: str
     device_spki_sha256: str
@@ -84,6 +90,19 @@ def app_key_id(der):
 def _is_int(value):
     # bool is an int subclass; `"version": true` must not pass as 1.
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _expiry_ms(value):
+    """Normalise expiresAt to epoch milliseconds.
+
+    rp_server signs ``time.time() + ttl`` (float seconds), older fixtures used
+    epoch milliseconds, and a JSON literal such as ``1e400`` parses to inf.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UsageError("pairing payload has no numeric expiresAt")
+    if not math.isfinite(value):
+        raise UsageError("pairing payload has a non-finite expiresAt")
+    return int(value * 1000) if value < EXPIRY_SECONDS_MAX else int(value)
 
 
 def _reject_constant(value):
@@ -134,9 +153,7 @@ def parse_pairing_uri(uri):
     code = data.get("code")
     if not isinstance(code, str) or len(code) != CODE_LENGTH:
         raise UsageError("pairing payload carries an invalid code")
-    expires_at = data.get("expiresAt")
-    if not _is_int(expires_at):
-        raise UsageError("pairing payload has no integer expiresAt")
+    expires_at = _expiry_ms(data.get("expiresAt"))
     if expires_at <= int(time.time() * 1000):
         raise AuthError("pairing code expired; ask the robot for a new one")
     if data.get("tlsEnabled") is not True:
@@ -279,6 +296,22 @@ def load_credentials(config):
 def load_entry(config):
     """Return the stored credentials for this host, or None."""
     return load_credentials(config).get(robot_key(config))
+
+
+def stored_tls_pin(config):
+    """The TLS SPKI pin recorded when this robot was paired, or ``""``.
+
+    A damaged credential file must not break commands that do not need
+    credentials (``health`` / ``identity``), so read errors behave like
+    "no stored pin" here; the credentialed paths still report the damage.
+    """
+    try:
+        entry = load_entry(config)
+    except AuthError:
+        return ""
+    if not entry:
+        return ""
+    return auth.normalise_pin(entry.get("tlsPin"))
 
 
 def _write_document(path, document):

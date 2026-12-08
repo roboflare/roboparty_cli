@@ -202,4 +202,5 @@ def ensure_token(config):
     token, expires_at = app_auth.challenge_login(config, entry)
     config.token = token
     config.token_expires_at = expires_at
+    config.paired_login = True
     return token

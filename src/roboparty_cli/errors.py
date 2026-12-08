@@ -47,6 +47,7 @@ class BoardSdkError(CliError):
 SERVER_ERRORS = {
     "CONTROL_BUSY": LeaseError,
     "CONTROL_STOPPED": StoppedError,
+    "LEASE_REQUIRED": LeaseError,
     "INVALID_TOKEN": AuthError,
     "UNAUTHORIZED": AuthError,
     "AUTH_FAILED": AuthError,

@@ -301,6 +301,27 @@ def test_movement_button_and_safety_commands(monkeypatch):
     assert owned.leased is True
 
 
+def test_policy_start_and_reset_acquire_the_lease_but_policy_stop_does_not(monkeypatch):
+    """ControlLease.dispatch only runs commands for the lease holder."""
+    started = FakeSession(Config(transport="proto"))
+    dispatch(Config(transport="proto"), ["policy", "start", "--name", "walk"],
+             session=started)
+    kinds = [call[0] for call in started.calls]
+    assert kinds.index("acquire") < kinds.index("policy")
+    assert ("policy", "walk", "start") in started.calls
+
+    stopped = FakeSession(Config(transport="proto"))
+    dispatch(Config(transport="proto"), ["policy", "stop", "--name", "walk"],
+             session=stopped)
+    assert ("acquire",) not in stopped.calls
+    assert ("policy", "walk", "stop") in stopped.calls
+
+    reset = FakeSession(Config(transport="proto"))
+    dispatch(Config(transport="proto"), ["reset"], session=reset)
+    kinds = [call[0] for call in reset.calls]
+    assert kinds.index("acquire") < kinds.index("reset")
+
+
 def test_board_command_error_paths(monkeypatch, tmp_path):
     with pytest.raises(BoardSdkError, match="unknown board command"):
         commands.cmd_board(commands.CommandContext(Config()), Namespace(board_command="bogus"))

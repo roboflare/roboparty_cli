@@ -16,6 +16,8 @@ JOG_KEYS = {
     "d": "right", "D": "right", curses.KEY_RIGHT: "right",
 }
 
+RECONNECT_INTERVAL = 5.0
+
 
 def _key_name(key):
     if isinstance(key, str):
@@ -103,6 +105,7 @@ class TuiApp:
         self.jog_direction = None
         self.last_key = None
         self.last_key_time = 0.0
+        self.last_reconnect = 0.0
         self.screen = None
         if initial_error:
             self.log.append("lease: {} (run 'lease acquire' to retry)".format(initial_error))
@@ -271,6 +274,23 @@ class TuiApp:
         return rows
 
     # -- main loop -----------------------------------------------------
+    def _recover(self):
+        """Reconnect after the server dropped the session (e.g. an expired JWT)."""
+        if not self.session.disconnected:
+            return
+        now = time.monotonic()
+        if now - self.last_reconnect < RECONNECT_INTERVAL:
+            return
+        self.last_reconnect = now
+        was_leased = self.session.leased
+        try:
+            self.session.reconnect()
+        except Exception as exc:  # keep the TUI alive and retry later
+            self.append_log("reconnect failed: {} (will retry)".format(exc))
+            return
+        suffix = " and re-acquired the lease" if was_leased else ""
+        self.append_log("reconnected{}".format(suffix))
+
     def run(self, screen):
         self.screen = screen
         screen.nodelay(True)
@@ -280,6 +300,7 @@ class TuiApp:
         except curses.error:
             pass
         while self.running:
+            self._recover()
             key = screen.getch()
             self.handle_key(key)
             self.render()

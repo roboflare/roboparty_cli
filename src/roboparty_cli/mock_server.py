@@ -2,8 +2,9 @@
 
 The real server multiplexes HTTP and WebSocket on one port, but the ``websockets``
 HTTP parser only accepts ``GET``. ``serve()`` therefore binds the public port
-itself: ``POST`` requests are answered locally (so ``/pair/register`` works) and
-everything else is relayed byte-for-byte to an internal WebSocket listener.
+itself: ``POST`` requests are answered locally (so ``/pair/code`` and
+``/pair/register`` work) and everything else is relayed byte-for-byte to an
+internal WebSocket listener.
 """
 
 from __future__ import annotations
@@ -19,10 +20,17 @@ import time
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from websockets.exceptions import ConnectionClosed
+
+from . import pairing
 
 PAIR_CODE = "E2E123"
 CHALLENGE_CODE = "challenge-e2e"
 AUTH_TOKEN = "e2e-jwt"
+PAIR_TTL = 300
+
+# Bodies rp_server only dispatches for the lease holder (ControlLease.dispatch).
+GATED_BODIES = ("policy_command", "reset")
 
 HTTP_BODIES = {
     "/health": {"status": "ok", "uptime_s": 12},
@@ -53,6 +61,9 @@ class MockRobot:
         self.pair_requests = []
         self.require_auth = False
         self.http_errors = {}
+        # Test knob: answer lease.acquire without granting the lease, so the
+        # server's LEASE_REQUIRED path can be driven from a black-box test.
+        self.reject_lease = False
 
     def identity(self):
         return {
@@ -87,6 +98,112 @@ def http_body_for(machine, path):
     if path == "/identity":
         return machine.identity()
     return HTTP_BODIES.get(path)
+
+
+def pair_code_document(machine):
+    """``POST /pair/code``: the signed payload rp_server puts in the QR URI.
+
+    rp_server's PairingManager.generate_code() uses ``time.time() + ttl``, i.e.
+    float **seconds**; the URI is signed over the same values.
+    """
+    expires_at = time.time() + PAIR_TTL
+    data = {
+        "version": 1,
+        "code": PAIR_CODE,
+        "expiresAt": expires_at,
+        "tlsEnabled": True,
+        # The dev mock serves plaintext, but the CLI refuses pairings issued
+        # without TLS, mirroring the robot's own payload.
+        "tlsSpkiSha256": machine.identity()["tlsSpkiSha256"],
+        "deviceSpkiSha256": machine.device_spki_sha256,
+        "softwareSn": "mock-sn",
+        "serial": "mock-serial",
+        "machineId": "mock-machine",
+    }
+    signature = machine.device_key.sign(pairing.canonical_payload(data).encode("utf-8"))
+    data["signature"] = base64.b64encode(signature).decode("ascii")
+    blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    payload = base64.urlsafe_b64encode(blob).decode("ascii").rstrip("=")
+    return {
+        "code": PAIR_CODE,
+        "expiresAt": expires_at,
+        "ttl": PAIR_TTL,
+        "uri": "{}?data={}".format(pairing.PAIRING_SCHEME, payload),
+    }
+
+
+def decode_client_frame(raw):
+    """Decode a text JSON frame or a binary ``Envelope`` into the common dict.
+
+    Returns None for binary frames when roboparty_proto is not installed, which
+    keeps the JSON-only dev setup usable.
+    """
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        pass
+    try:
+        from roboparty.v1 import envelope_pb2
+    except ImportError:
+        return None
+    envelope = envelope_pb2.Envelope()
+    try:
+        envelope.ParseFromString(bytes(raw))
+    except Exception:
+        return None
+    body = envelope.WhichOneof("body")
+    if not body:
+        return None
+    message = {"type": body, "sequence": int(envelope.header.sequence)}
+    if body == "control":
+        message["axes"] = [{"axis": item.axis, "value": item.value}
+                           for item in envelope.control.axes]
+        message["buttons"] = [{"button": item.button, "state": item.state, "id": item.id}
+                              for item in envelope.control.buttons]
+    elif body == "button":
+        message.update(button=envelope.button.button, state=envelope.button.state,
+                       id=envelope.button.id)
+    elif body == "policy_command":
+        message.update(name=envelope.policy_command.name,
+                       action=envelope.policy_command.action)
+    elif body == "reset":
+        message.update(token=envelope.reset.token)
+    elif body == "stop":
+        message.update(status=envelope.stop.status,
+                       request_id=envelope.stop.request_id)
+    elif body == "lease_command":
+        message.update(action=envelope.lease_command.action,
+                       request_id=envelope.lease_command.request_id)
+    return message
+
+
+def handle_frame(machine, session_state, message):
+    """Reply frames for one client frame, mirroring rp_server's lease rules."""
+    kind = message.get("type")
+    if kind == "lease.acquire":
+        response = response_for(machine, message)
+        session_state["leased"] = bool(
+            response and response.get("status") == "acquired" and not machine.reject_lease)
+        return [response] if response is not None else []
+    if kind == "lease.release":
+        session_state["leased"] = False
+        return [response_for(machine, message)]
+    if kind == "policy_command" and message.get("action") == 2:
+        # policy ACTION_STOP is short-circuited before the lease check.
+        return [{"type": "policy_response", "name": message.get("name"),
+                 "state": "STOPPED"}]
+    if kind in GATED_BODIES and not session_state["leased"]:
+        # ControlLease.dispatch() rejects commands from a session without the
+        # lease; STOP is short-circuited before that check.
+        return [{"type": "error", "code": "LEASE_REQUIRED",
+                 "message": "explicit lease.acquire required"}]
+    if kind == "policy_command":
+        return [{"type": "policy_response", "name": message.get("name"),
+                 "state": "RUNNING"}]
+    if kind == "reset":
+        return [{"type": "reset_response", "status": "ok"}]
+    response = response_for(machine, message)
+    return [response] if response is not None else []
 
 
 def register_document(machine, raw):
@@ -239,6 +356,10 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         path = head.split(b" ")[1].decode("ascii", "replace").split("?")[0]
         if path == "/pair/register":
             status, document = register_document(self.server.machine, body)
+        elif path == "/pair/code":
+            # rp_server restricts this to loopback; the mock is loopback-only
+            # in practice, so it does not enforce the restriction.
+            status, document = 200, pair_code_document(self.server.machine)
         else:
             status, document = 404, {"error": "not found"}
         payload = json.dumps(document).encode("utf-8")
@@ -280,37 +401,44 @@ def serve(host="127.0.0.1", port=0):
         )
 
     def handler(connection):
+        def send(frame):
+            # The client may close right after its final frame (e.g. the lease
+            # release reply); that must not raise inside the mock.
+            try:
+                connection.send(json.dumps(frame))
+            except ConnectionClosed:
+                pass
+
         authenticated = (
             bool(connection.request.headers.get("Authorization")) or not machine.require_auth)
+        # Lease ownership is per connection, as it is on rp_server.
+        session_state = {"leased": False}
         if machine.telemetry:
-            connection.send(json.dumps({
+            send({
                 "type": "battery", "timestamp": 1, "sequence": 1,
                 "voltage": 12.0, "current": 0.5, "soc": 80, "temp": 30,
-            }))
-            connection.send(json.dumps({
+            })
+            send({
                 "type": "imu", "timestamp": 1, "sequence": 2,
                 "quat": [1, 0, 0, 0], "ang_vel": [0, 0, 0],
-            }))
+            })
         for raw in connection:
-            try:
-                message = json.loads(raw)
-            except ValueError:
-                # Binary Envelope frames need the real roboparty-proto server.
+            message = decode_client_frame(raw)
+            if message is None:
                 continue
             machine.messages.append(message)
             frames, authenticated = auth_frames(message, machine, authenticated)
             if frames is not None:
                 for frame in frames:
-                    connection.send(json.dumps(frame))
+                    send(frame)
                 continue
             if machine.require_auth and not authenticated:
-                connection.send(json.dumps({
+                send({
                     "type": "error", "code": "UNAUTHORIZED", "message": "authenticate first",
-                }))
+                })
                 continue
-            response = response_for(machine, message)
-            if response is not None:
-                connection.send(json.dumps(response))
+            for frame in handle_frame(machine, session_state, message):
+                send(frame)
 
     ws_server = ws_serve(handler, host, 0, process_request=process_request)
     ws_thread = threading.Thread(target=ws_server.serve_forever, name="mock-ws", daemon=True)
@@ -329,8 +457,9 @@ def serve(host="127.0.0.1", port=0):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="roboparty-mock",
-        description="Offline mock rp_server: HTTP discovery plus text-frame endpoints "
-                    "(/ws-json and /ws) for the JSON lease protocol.",
+        description="Offline mock rp_server: HTTP discovery, pairing codes and "
+                    "text-frame endpoints (/ws-json and /ws) for the JSON lease "
+                    "protocol; binary Envelope frames need roboparty_proto.",
     )
     parser.add_argument("--mock", action="store_true",
                         help="accepted for compatibility with the documented dev_run.sh usage")

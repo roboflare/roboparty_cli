@@ -6,7 +6,7 @@ import stat
 import time
 
 import pytest
-from conftest import run_cli
+from conftest import fetch_pairing_uri, run_cli
 
 from roboparty_cli import pairing
 
@@ -154,7 +154,7 @@ def test_error_exit_codes(robot):
 
 
 def pairing_uri(robot, **overrides):
-    """Build the URI the robot's QR code would carry, signed with its device key."""
+    """A locally built URI for the negative cases (expired / tampered payloads)."""
     data = {
         "version": 1,
         "code": "E2E123",
@@ -174,12 +174,17 @@ def pairing_uri(robot, **overrides):
 
 
 def test_pairing_unlocks_token_less_commands(robot, tmp_path):
-    """The whole pairing contract: URI -> register -> JWT -> HTTP and WS control."""
+    """The whole pairing contract: /pair/code -> register -> JWT -> HTTP and WS control."""
     robot.require_auth = True
     pair_file = tmp_path / "paired.json"
     robot_file_key = "127.0.0.1:{}".format(robot.port)
 
-    paired = run_cli(robot, "pair", "--uri", pairing_uri(robot), token=None, pair_file=pair_file)
+    issued = fetch_pairing_uri(robot)
+    # rp_server signs time.time() + ttl: float seconds, not milliseconds.
+    assert isinstance(issued["expiresAt"], float)
+    assert pairing.parse_pairing_uri(issued["uri"]).expires_at == int(issued["expiresAt"] * 1000)
+
+    paired = run_cli(robot, "pair", "--uri", issued["uri"], token=None, pair_file=pair_file)
     assert paired.returncode == 0, paired.stderr
     assert "paired with {}".format(robot_file_key) in paired.stdout
     assert "E2E123" not in paired.stdout + paired.stderr
@@ -194,11 +199,12 @@ def test_pairing_unlocks_token_less_commands(robot, tmp_path):
     # The store holds key material only: no pairing code, no signature, no JWT.
     assert not {"code", "signature", "token"} & set(entry)
 
-    again = run_cli(robot, "pair", "--uri", pairing_uri(robot), token=None, pair_file=pair_file)
+    again = run_cli(robot, "pair", "--uri", fetch_pairing_uri(robot)["uri"],
+                    token=None, pair_file=pair_file)
     assert again.returncode == 2
     assert "already paired" in again.stderr
 
-    forced = run_cli(robot, "pair", "--uri", pairing_uri(robot), "--force",
+    forced = run_cli(robot, "pair", "--uri", fetch_pairing_uri(robot)["uri"], "--force",
                      token=None, pair_file=pair_file)
     assert forced.returncode == 0, forced.stderr
     assert "robot replaced {}".format(entry["appKeyId"]) in forced.stdout
@@ -245,6 +251,40 @@ def test_pairing_unlocks_token_less_commands(robot, tmp_path):
     denied = run_cli(robot, "lease", "acquire", token=None, pair_file=pair_file)
     assert denied.returncode == 2
     assert "roboparty pair --uri" in denied.stderr
+
+
+def test_stored_pin_removes_the_missing_pin_warning(robot, tmp_path):
+    """F2: the pin recorded by `pair` must be reused by later commands."""
+    robot.require_auth = True
+    pair_file = tmp_path / "paired.json"
+    issued = fetch_pairing_uri(robot)
+    paired = run_cli(robot, "pair", "--uri", issued["uri"], token=None, pair_file=pair_file)
+    assert paired.returncode == 0, paired.stderr
+
+    result = run_cli(robot, "--json", "lease", "acquire", token=None,
+                     pair_file=pair_file, pin=None, transport="proto")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"status": "acquired"}
+    assert "no TLS pin configured" not in result.stderr
+
+
+def test_pin_warning_is_printed_once_when_no_pin_is_stored(robot, tmp_path):
+    """F6: challenge_login caches /identity, so there is a single warning."""
+    robot.require_auth = True
+    pair_file = tmp_path / "paired.json"
+    issued = fetch_pairing_uri(robot)
+    paired = run_cli(robot, "pair", "--uri", issued["uri"], token=None, pair_file=pair_file)
+    assert paired.returncode == 0, paired.stderr
+
+    document = json.loads(pair_file.read_text(encoding="utf-8"))
+    entry = document["robots"]["127.0.0.1:{}".format(robot.port)]
+    del entry["tlsPin"]
+    pair_file.write_text(json.dumps(document), encoding="utf-8")
+
+    result = run_cli(robot, "--json", "lease", "acquire", token=None,
+                     pair_file=pair_file, pin=None)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("no TLS pin configured") == 1
 
 
 def test_pairing_rejects_a_uri_the_robot_did_not_sign(robot, tmp_path):

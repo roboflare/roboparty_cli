@@ -113,6 +113,7 @@ def test_decode_message_falls_back_to_envelope(fake_pb2):
 def test_error_from_message_maps_server_codes():
     assert isinstance(protocol.error_from_message({"type": "error", "code": "CONTROL_BUSY"}), LeaseError)
     assert isinstance(protocol.error_from_message({"type": "error", "code": "CONTROL_STOPPED"}), StoppedError)
+    assert isinstance(protocol.error_from_message({"type": "error", "code": "LEASE_REQUIRED"}), LeaseError)
     assert isinstance(protocol.error_from_message({"type": "lease", "status": "BUSY"}), LeaseError)
     assert isinstance(protocol.error_from_message({"type": "lease", "status": "CONTROL_STOPPED"}), StoppedError)
     assert isinstance(protocol.error_from_message({"type": "lease_response", "status": "stopped"}), StoppedError)

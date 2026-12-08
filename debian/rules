@@ -9,4 +9,15 @@ override_dh_auto_build:
 
 override_dh_auto_test:
 
+# release.yml builds the roboparty_proto wheel (scripts/fetch_proto_wheel.sh)
+# before dpkg-buildpackage, so the bindings ship inside the package and Debian
+# users do not need a second download. A local build without proto-dist/ still
+# produces the JSON-only package.
 override_dh_auto_install:
+	if ls proto-dist/*.whl >/dev/null 2>&1; then \
+		python3 -m pip install --no-deps --no-index --no-compile \
+			--target debian/roboparty-cli/usr/lib/python3/dist-packages \
+			proto-dist/*.whl; \
+	else \
+		echo "no proto wheel in proto-dist; building a JSON-only package" >&2; \
+	fi

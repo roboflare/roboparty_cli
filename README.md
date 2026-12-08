@@ -60,7 +60,7 @@
 
 - 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` binary frames with subprotocol `roboparty.v2.proto` (lease and heartbeat stay JSON text frames on both).
 - 🔏 **Fail-closed security** — Bearer token in headers only, mandatory TLS SPKI pin for remote hosts, hostname verification always on, no trust-all fallback.
-- 🔗 **Pairing & app keys** — `pair --uri` registers a local EC P-256 key from the robot's signed QR code, then every command exchanges it for a JWT via challenge-response; the private key lives in a `0600` file and no token is ever written to disk.
+- 🔗 **Pairing & app keys** — `pair --uri` registers a local EC P-256 key from the robot's signed QR code, then every command exchanges it for a JWT via challenge-response. The pin recorded while pairing is reused, so a paired remote robot needs no `--tls-pin`; the private key lives in a `0600` file and no token is ever written to disk.
 - 🎮 **Shared session** — one-shot commands and the TUI share `Session`: lease ownership, background heartbeat (`1s`), input refresh (`20Hz`) and a telemetry buffer.
 - 🛑 **Explicit stop semantics** — `estop` latches a software stop; `estop-clear` clears it (the TUI reacquires control, one-shot commands must run `lease acquire` again). `move stop` is never gated on the lease. `reset` is admin-only and is *not* an emergency stop.
 - 📦 **Board SDK wrappers** — `board motors|imu|motion|set-zero` call upstream `roboparty_example` scripts under `/opt/roboparty/sample`; hardware drivers are never reimplemented.
@@ -128,9 +128,9 @@ The flow is fail-closed: identity pin verification precedes WSS connection, and 
 # 1. install (the JSON transport needs nothing else)
 python3 -m pip install -e .
 
-# optional: protobuf mode (policy/reset) needs the roboparty_proto wheel first.
-# It is not on PyPI; each release attaches it as an asset. Install the downloaded
-# wheel (it requires Python >= 3.10), then the extra:
+# optional: protobuf mode (policy/reset) needs the roboparty_proto bindings.
+# The Debian package already ships them; a source install fetches the wheel
+# attached to each release (it is not on PyPI) and then the extra:
 #   python3 -m pip install ./roboparty_proto-*-py3-none-any.whl
 #   python3 -m pip install -e '.[proto]'
 
@@ -150,7 +150,7 @@ roboparty move forward --duration 1 --speed 0.6
 roboparty
 ```
 
-> For a remote robot, omitting `--tls-pin` is a hard failure. Self-signed certificates additionally require `--ca-cert /path/to/tls.crt`.
+> For a remote robot the TLS pin is mandatory: pass `--tls-pin` / `ROBOPARTY_TLS_PIN`, or run `pair --uri` once and the stored pin is reused from then on. Self-signed certificates additionally require `--ca-cert /path/to/tls.crt`.
 >
 > Plain `ws://` is only permitted with `--insecure-local` on a loopback host. Tokens are never placed in URLs.
 >
@@ -204,7 +204,9 @@ roboparty --host 192.168.1.20 pair --uri 'roboparty://pair?data=...'
 roboparty --host 192.168.1.20 pair --forget
 ```
 
-> `policy` and `reset` are exposed only on binary `/ws`; they require `--transport proto`. `reset` additionally requires `admin` scope and clears motor errors — it is not an emergency stop.
+> `policy` and `reset` are exposed only on binary `/ws`; they require `--transport proto`. `policy start` and `reset` acquire the lease first; `policy stop` never does, so it works while another controller holds the lease. `reset` additionally requires `admin` scope and clears motor errors — it is not an emergency stop.
+>
+> A one-shot `lease acquire` is released when its process exits. Hold a lease across commands with the TUI or `with Session(config).open(acquire=True)`.
 >
 > `button` accepts 17 names, but the JSON gateway maps only 12 (`a`, `b`, `x`, `y`, `lb`, `rb`, `ltb`, `rtb`, `du`, `dd`, `dl`, `dr`). `ls`, `rs`, `start`, `select` and `mode` exist only on the protobuf path; on `--transport json` they fail fast with exit `7` instead of being dropped silently.
 
@@ -236,8 +238,10 @@ roboparty --host 192.168.1.20 pair --forget
 
 - The app private key (EC P-256) is stored in `~/.config/roboparty/paired.json` with mode `0600`, one entry per `host:port`; `--pair-file` / `ROBOPARTY_PAIR_FILE` move it elsewhere. It is the only credential the CLI writes to disk — JWTs are never persisted.
 - `pair` verifies the TLS pin carried by the URI before the 6-digit code is sent, and refuses URIs that are expired, forged, or issued without TLS. The app public key is DER SPKI base64, and `appKeyId` is `sha256(DER)[:16]`.
+- The URI also records `tlsPin`; commands for that `host:port` fall back to it, so a paired remote robot needs no `--tls-pin` and no service token. An explicit `--tls-pin` always wins.
+- `expiresAt` from `POST /pair/code` is float **seconds** (`time.time() + ttl`). The CLI accepts seconds or milliseconds, and verifies the signature over the value exactly as received.
 - Token precedence is unchanged: `--token` > `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` > paired app key. Any command that needs credentials logs in automatically and reuses the JWT for the rest of the process.
-- The JWT expires after 900s and is not refreshed, so a long TUI session is disconnected after that. Use a service token for long-running operations.
+- The JWT expires after 900s. The TUI re-authenticates and reconnects when the server drops the session, re-acquiring the lease when it still can; a one-shot command simply logs in again on its next run. Long unattended control can still use a service token.
 - Pairing codes are single-use and allow three attempts; `/pair/register` is unauthenticated by design. The CLI never retries, and never logs the code, the private key or the JWT.
 
 <div align="right">
@@ -333,7 +337,7 @@ roboparty --insecure-local --token dev --transport proto lease acquire
 
 > The mock pushes sample `battery` / `imu` frames on connect, so the telemetry command prints something; pass `--no-telemetry` to `dev_run.sh` for a silent server.
 >
-> The mock only decodes text frames. Lease and heartbeat are JSON on `/ws` too, which is why the proto `lease acquire` above works against it; `control`, `button`, `policy` and `reset` are binary `Envelope` bodies and need the real `roboparty_rp_server` plus the `roboparty_proto` wheel.
+> The mock decodes binary `Envelope` frames only when `roboparty_proto` is installed; lease and heartbeat stay JSON on both endpoints. `policy` and `reset` run against it once the bindings are present, and are rejected with `LEASE_REQUIRED` unless the session holds the lease (`policy stop` is exempt).
 
 ### 4. Production deployment
 
@@ -382,10 +386,10 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 ### 8. Intranet / air-gapped deployment
 
 - Copy the wheel (`dist/*.whl`) or the `.deb` into the robot; install with `pip install` or `dpkg -i`.
-- The `.deb` ships only `roboparty_cli` and the `/usr/bin/roboparty` launcher; it never contains protobuf bindings.
-- For protobuf mode, also stage the `roboparty_proto-*.whl` release asset. `.github/workflows/release.yml` builds it from a pinned `roboparty_rp_server` commit with that repo's `scripts/build_proto_wheel.py` and attaches it next to the CLI artifacts; move the pin (repository variable `ROBOPARTY_PROTO_REF`) only when the contract changes.
+- The `.deb` ships `roboparty_cli`, the `/usr/bin/roboparty` launcher **and** the `roboparty_proto` bindings, so protobuf mode only needs `python3-protobuf (>= 4.21)` (a Recommends, installed by apt unless disabled).
+- `.github/workflows/release.yml` builds the bindings from a pinned `roboparty_rp_server` commit with that repo's `scripts/build_proto_wheel.py` before `dpkg-buildpackage`, and attaches the same wheel to the release; move the pin (repository variable `ROBOPARTY_PROTO_REF`) only when the contract changes.
 - Supply the TLS pin from the out-of-band pairing URI; do not rely on a public CA in an air-gapped network.
-- Use `ROBOPARTY_TRANSPORT=json` if the protobuf wheel cannot be delivered.
+- Use `ROBOPARTY_TRANSPORT=json` on distributions whose protobuf runtime is older than 4.21; the bindings cannot be imported there, but JSON and pairing still work.
 
 <div align="right">
 
@@ -410,7 +414,7 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 | `scripts/dev_run.sh --mock --port 9000` | Start the bundled mock rp_server for offline checks; it pushes sample telemetry and only accepts text frames on both `/ws-json` and `/ws`. |
 | `roboparty health && roboparty identity` | Verify HTTP discovery and TLS pin resolution. |
 | `TERM=xterm-256color roboparty` | Manually exercise TUI history, jog, estop and lease release. |
-| `roboparty --transport proto policy start --name walk` | Verify protobuf-only commands when the wheel is installed. |
+| `roboparty --transport proto policy start --name walk` | Verify protobuf-only commands once `python3-protobuf (>= 4.21)` is installed. |
 
 > Report control failures with the command, server response and `roboparty identity` output. Never paste tokens.
 
@@ -443,7 +447,7 @@ Two endpoints are supported; they are selected by `--transport`.
 | Endpoint | Frames | Commands | Notes |
 |---|---|---|---|
 | `/ws-json` | text JSON | `control`, `lease.*`, `heartbeat`, `stop`, telemetry | Default; no protobuf dependency. |
-| `/ws` | binary `Envelope` + text JSON | `control`, `button`, `stop`, `policy_command`, `reset` (binary); `lease.*`, `heartbeat` (text JSON) | Requires `roboparty_proto` and subprotocol `roboparty.v2.proto`. |
+| `/ws` | binary `Envelope` + text JSON | `control`, `button`, `stop`, `policy_command`, `reset` (binary); `lease.*`, `heartbeat` (text JSON) | Needs the `roboparty_proto` bindings (shipped in the `.deb`) and subprotocol `roboparty.v2.proto`. |
 
 > Lease frames stay JSON on `/ws` on purpose: the server routes any other binary body into the control-lease handler and answers `LEASE_REQUIRED`, so a binary `lease_command` can never acquire control over WebSocket.
 
@@ -530,7 +534,7 @@ This repository ships the Python client. Other language clients are maintained u
 
 | Language | Install | Package / module |
 |---|---|---|
-| Python | `python3 -m pip install -e .` | `roboparty_cli` (protobuf mode: install the `roboparty_proto` wheel first, then `-e '.[proto]'`) |
+| Python | `python3 -m pip install -e .` | `roboparty_cli` (protobuf mode: install the `roboparty_proto` wheel first, then `-e '.[proto]'`; the `.deb` already ships it) |
 | Python (CLI) | `python3 -m pip install -e .` | `roboparty` console script |
 | Board SDK | `sudo dpkg -i roboparty-py-example_*.deb` | `/opt/roboparty/sample` |
 

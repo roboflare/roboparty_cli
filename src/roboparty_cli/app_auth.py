@@ -66,6 +66,10 @@ def challenge_login(config, entry=None):
     if result.get("ok") is not True:
         raise AuthError("challenge-response login rejected: {}".format(
             result.get("reason") or "no reason given"))
+    if config.identity is None:
+        # The login transport already fetched /identity; keep it so the caller's
+        # own transport does not fetch (and warn) a second time.
+        config.identity = login_config.identity
     token = result.get("token")
     if not isinstance(token, str) or not token:
         raise AuthError("challenge-response login returned no token")

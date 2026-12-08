@@ -9,7 +9,7 @@ from roboparty_cli.tui import LineEditor, TuiApp, _key_name, complete_input, jog
 
 
 class FakeSession:
-    def __init__(self, failure=None, acquire_error=None):
+    def __init__(self, failure=None, acquire_error=None, reconnect_error=None):
         self.config = Config()
         self.leased = False
         self.stop_latched = False
@@ -19,6 +19,9 @@ class FakeSession:
         self.output = print
         self.failure = failure
         self.acquire_error = acquire_error
+        self.reconnect_error = reconnect_error
+        self.disconnected = False
+        self.reconnects = 0
         self.closed = False
 
     def open(self, acquire=False):
@@ -30,6 +33,13 @@ class FakeSession:
         if self.acquire_error:
             raise self.acquire_error
         self.leased = True
+
+    def reconnect(self):
+        self.reconnects += 1
+        if self.reconnect_error:
+            raise self.reconnect_error
+        self.disconnected = False
+        return self
 
     def close(self):
         self.closed = True
@@ -274,6 +284,37 @@ def test_render_handles_panels_telemetry_and_small_screens(fake_screen, monkeypa
 
     empty = TuiApp(Config(), FakeSession())
     assert empty._telemetry_rows() == ["waiting for telemetry..."]
+
+
+def test_recover_reconnects_after_a_dropped_session(monkeypatch):
+    session = FakeSession()
+    app = TuiApp(Config(), session)
+
+    app._recover()
+    assert session.reconnects == 0
+
+    session.disconnected = True
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 100.0)
+    app._recover()
+    assert session.reconnects == 1
+    assert any("reconnected" in line for line in app.log)
+
+    session.disconnected = True
+    app._recover()
+    assert session.reconnects == 1, "attempts must be throttled"
+
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 200.0)
+    session.leased = True
+    app._recover()
+    assert session.reconnects == 2
+    assert any("re-acquired the lease" in line for line in app.log)
+
+    failing = FakeSession(reconnect_error=UsageError("lease busy"))
+    failing.disconnected = True
+    failing_app = TuiApp(Config(), failing)
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 300.0)
+    failing_app._recover()
+    assert any("reconnect failed" in line for line in failing_app.log)
 
 
 def test_main_loop_and_module_run(monkeypatch, fake_screen):

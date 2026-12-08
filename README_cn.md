@@ -60,7 +60,7 @@
 
 - 🧩 **双传输路径** — `/ws-json` 使用兼容 `json_gateway.py` 的文本 JSON 帧；`/ws` 使用带子协议 `roboparty.v2.proto` 的 `roboparty.v1` `Envelope` 二进制帧（租约与心跳在两条路径上都是 JSON 文本帧）。
 - 🔏 **Fail-closed 安全** — Bearer token 只放 header；远程主机强制 TLS SPKI pin；始终校验主机名；没有 trust-all 回退。
-- 🔗 **配对与应用密钥** — `pair --uri` 用机器人签名的二维码注册本机 EC P-256 公钥，之后每条命令都用 challenge-response 换取 JWT；私钥保存在权限 `0600` 的文件里，token 从不落盘。
+- 🔗 **配对与应用密钥** — `pair --uri` 用机器人签名的二维码注册本机 EC P-256 公钥，之后每条命令都用 challenge-response 换取 JWT；配对时记录的 pin 会被复用，已配对的远程机器人不再需要 `--tls-pin`。私钥保存在权限 `0600` 的文件里，token 从不落盘。
 - 🎮 **共享会话** — 一次性命令与 TUI 共用 `Session`：租约所有权、后台心跳（`1s`）、输入刷新（`20Hz`）与遥测缓冲。
 - 🛑 **显式停止语义** — `estop` 锁存软件停止；`estop-clear` 清除锁存（TUI 内会自动重获控制，一次性命令需再次 `lease acquire`）。`move stop` 不受租约门禁。`reset` 仅 admin 可用，且*不是*急停。
 - 📦 **板端 SDK 包装** — `board motors|imu|motion|set-zero` 调用 `/opt/roboparty/sample` 下的上游 `roboparty_example` 脚本，不重复实现硬件驱动。
@@ -128,9 +128,9 @@
 # 1. 安装（JSON 传输无需其它依赖）
 python3 -m pip install -e .
 
-# 可选：protobuf 模式（policy/reset）需要先装 roboparty_proto wheel。
-# 它没有发布到 PyPI，每个 release 会把它作为资产附上。安装下载的 wheel
-# （该 wheel 要求 Python >= 3.10），再装 extra：
+# 可选：protobuf 模式（policy/reset）需要 roboparty_proto 绑定。
+# Debian 包已内置绑定；源码安装则先装 release 附带的 wheel（它不在 PyPI），
+# 再装 extra：
 #   python3 -m pip install ./roboparty_proto-*-py3-none-any.whl
 #   python3 -m pip install -e '.[proto]'
 
@@ -150,7 +150,7 @@ roboparty move forward --duration 1 --speed 0.6
 roboparty
 ```
 
-> 远程机器人若省略 `--tls-pin` 会在 TLS 握手前直接失败。自签证书还需要 `--ca-cert /path/to/tls.crt`。
+> 远程机器人的 TLS pin 是必需的：传 `--tls-pin` / `ROBOPARTY_TLS_PIN`，或先执行一次 `pair --uri`，之后会复用已保存的 pin。自签证书还需要 `--ca-cert /path/to/tls.crt`。
 >
 > 明文 `ws://` 只允许在 loopback 上通过 `--insecure-local` 使用。Token 绝不出现在 URL 中。
 >
@@ -204,7 +204,9 @@ roboparty --host 192.168.1.20 pair --uri 'roboparty://pair?data=...'
 roboparty --host 192.168.1.20 pair --forget
 ```
 
-> `policy` 与 `reset` 只在二进制 `/ws` 上暴露，需要 `--transport proto`。`reset` 还需 `admin` scope，用于清除电机错误——它不是急停。
+> `policy` 与 `reset` 只在二进制 `/ws` 上暴露，需要 `--transport proto`。`policy start` 与 `reset` 会先获取租约；`policy stop` 从不获取，因此在别的控制器持有租约时仍可停止。`reset` 还需 `admin` scope，用于清除电机错误——它不是急停。
+>
+> 一次性 `lease acquire` 会随进程退出而释放。要用多条命令保持租约，请用 TUI 或 `with Session(config).open(acquire=True)`。
 >
 > `button` 接受 17 个按键名，但 JSON 网关只映射 12 个（`a`、`b`、`x`、`y`、`lb`、`rb`、`ltb`、`rtb`、`du`、`dd`、`dl`、`dr`）。`ls`、`rs`、`start`、`select`、`mode` 只在 protobuf 路径存在；在 `--transport json` 下会直接以退出码 `7` 失败，而不是被静默丢弃。
 
@@ -236,8 +238,10 @@ roboparty --host 192.168.1.20 pair --forget
 
 - 应用私钥（EC P-256）保存在 `~/.config/roboparty/paired.json`，权限 `0600`，按 `host:port` 各一条；`--pair-file` / `ROBOPARTY_PAIR_FILE` 可改路径。它是 CLI 唯一写入磁盘的凭据——JWT 从不持久化。
 - `pair` 会在发送 6 位配对码之前校验 URI 携带的 TLS pin，并拒绝过期、签名不符或未启用 TLS 的 URI。应用公钥为 DER SPKI 的 base64，`appKeyId` 是 `sha256(DER)[:16]`。
+- 该 URI 还会记录 `tlsPin`；之后针对同一 `host:port` 的命令会回落到它，因此已配对的远程机器人不需要 `--tls-pin`，也不需要服务 token。显式 `--tls-pin` 始终优先。
+- `POST /pair/code` 返回的 `expiresAt` 是浮点**秒**（`time.time() + ttl`）。CLI 同时接受秒与毫秒，并按收到的原始数值校验签名。
 - token 优先级不变：`--token` > `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` > 配对应用密钥。需要凭据的命令会自动登录，并在本进程余下时间内复用该 JWT。
-- JWT 900s 过期且不会自动续期，因此长时间的 TUI 会话会被断开；长时操作请使用服务 token。
+- JWT 900s 过期。服务端断开会话时，TUI 会自动重新登录并重连，并在仍可获取时重新取回租约；一次性命令则在下一次运行时重新登录。长时间无人值守的控制仍可使用服务 token。
 - 配对码一次性、允许 3 次尝试，`/pair/register` 本身按设计不鉴权。CLI 不重试，也从不打印配对码、私钥或 JWT。
 
 <div align="right">
@@ -333,7 +337,7 @@ roboparty --insecure-local --token dev --transport proto lease acquire
 
 > mock 默认在连接时推送样例 `battery` / `imu` 帧，因此 telemetry 命令能看到输出；给 `dev_run.sh` 加 `--no-telemetry` 可关闭。
 >
-> mock 只解析文本帧。租约与心跳在 `/ws` 上同样是 JSON 帧，所以上面的 proto `lease acquire` 可以跑通；`control`、`button`、`policy`、`reset` 是二进制 `Envelope`，仍需真实的 `roboparty_rp_server` 与 `roboparty_proto` wheel。
+> mock 只在安装了 `roboparty_proto` 时解析二进制 `Envelope` 帧；租约与心跳在两种端点上仍是 JSON。绑定存在时 `policy` 与 `reset` 可在 mock 上跑通；若会话未持有租约，会以 `LEASE_REQUIRED` 拒绝（`policy stop` 例外）。
 
 ### 4. 生产部署
 
@@ -382,10 +386,10 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 ### 8. 内网 / 离线部署
 
 - 将 wheel（`dist/*.whl`）或 `.deb` 拷贝进机器人，用 `pip install` 或 `dpkg -i` 安装。
-- `.deb` 只包含 `roboparty_cli` 与 `/usr/bin/roboparty` 启动器，从不携带 protobuf 绑定。
-- protobuf 模式还需投递 `roboparty_proto-*.whl` 发布资产。`.github/workflows/release.yml` 会从钉住的 `roboparty_rp_server` commit 用该仓库的 `scripts/build_proto_wheel.py` 构建，并与 CLI 产物一起上传；只有契约变更时才移动这个 pin（仓库变量 `ROBOPARTY_PROTO_REF`）。
+- `.deb` 包含 `roboparty_cli`、`/usr/bin/roboparty` 启动器**以及** `roboparty_proto` 绑定，因此 protobuf 模式只需 `python3-protobuf (>= 4.21)`（列为 Recommends，apt 默认会安装）。
+- `.github/workflows/release.yml` 会在 `dpkg-buildpackage` 之前，从钉住的 `roboparty_rp_server` commit 用该仓库的 `scripts/build_proto_wheel.py` 构建绑定，并把同一个 wheel 挂到 Release；只有契约变更时才移动这个 pin（仓库变量 `ROBOPARTY_PROTO_REF`）。
 - TLS pin 从带外配对 URI 获取；内网环境不要依赖公共 CA。
-- 若无法投递 protobuf wheel，使用 `ROBOPARTY_TRANSPORT=json`。
+- 若发行版的 protobuf runtime 低于 4.21，绑定无法导入，请使用 `ROBOPARTY_TRANSPORT=json`；JSON 与配对仍可用。
 
 <div align="right">
 
@@ -410,7 +414,7 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 | `scripts/dev_run.sh --mock --port 9000` | 启动自带 mock rp_server 做离线检查；默认推送样例遥测，`/ws-json` 与 `/ws` 都只处理文本帧。 |
 | `roboparty health && roboparty identity` | 验证 HTTP 发现与 TLS pin 解析。 |
 | `TERM=xterm-256color roboparty` | 手动验证 TUI 历史、点动、急停与租约释放。 |
-| `roboparty --transport proto policy start --name walk` | wheel 安装后验证 protobuf 专用命令。 |
+| `roboparty --transport proto policy start --name walk` | 装好 `python3-protobuf (>= 4.21)` 后验证 protobuf 专用命令。 |
 
 > 报告控制失败时请附上命令、服务端响应与 `roboparty identity` 输出。不要粘贴 token。
 
@@ -443,7 +447,7 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 | 端点 | 帧 | 命令 | 说明 |
 |---|---|---|---|
 | `/ws-json` | 文本 JSON | `control`、`lease.*`、`heartbeat`、`stop`、遥测 | 默认路径，无 protobuf 依赖。 |
-| `/ws` | 二进制 `Envelope` + 文本 JSON | `control`、`button`、`stop`、`policy_command`、`reset`（二进制）；`lease.*`、`heartbeat`（文本 JSON） | 需要 `roboparty_proto` 和子协议 `roboparty.v2.proto`。 |
+| `/ws` | 二进制 `Envelope` + 文本 JSON | `control`、`button`、`stop`、`policy_command`、`reset`（二进制）；`lease.*`、`heartbeat`（文本 JSON） | 需要 `roboparty_proto` 绑定（`.deb` 已内置）和子协议 `roboparty.v2.proto`。 |
 
 > 租约帧在 `/ws` 上刻意保持 JSON：服务端会把其它二进制 body 交给控制租约处理器并返回 `LEASE_REQUIRED`，因此二进制 `lease_command` 在 WebSocket 上永远拿不到租约。
 
@@ -530,7 +534,7 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 
 | 语言 | 安装 | 包 / 模块 |
 |---|---|---|
-| Python | `python3 -m pip install -e .` | `roboparty_cli`（protobuf 模式：先装 `roboparty_proto` wheel，再用 `-e '.[proto]'`） |
+| Python | `python3 -m pip install -e .` | `roboparty_cli`（protobuf 模式：先装 `roboparty_proto` wheel，再用 `-e '.[proto]'`；`.deb` 已内置该 wheel） |
 | Python（CLI） | `python3 -m pip install -e .` | `roboparty` 控制台脚本 |
 | 板端 SDK | `sudo dpkg -i roboparty-py-example_*.deb` | `/opt/roboparty/sample` |
 

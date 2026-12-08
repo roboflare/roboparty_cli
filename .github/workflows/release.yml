@@ -35,11 +35,20 @@ jobs:
       - name: Check versions
         run: bash scripts/bump_version.sh --check
 
+      # v0.5.0 shipped an empty Release body; the notes now come from the top
+      # debian/changelog entry, and the placeholder bullet is rejected here.
+      - name: Check release notes
+        run: python3 scripts/release_notes.py --check
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential dpkg-dev debhelper
           python3 -m pip install --upgrade build
+
+      - name: Build roboparty_proto wheel
+        shell: bash
+        run: bash scripts/fetch_proto_wheel.sh proto-dist
 
       - name: Build Debian package
         run: |
@@ -48,30 +57,6 @@ jobs:
 
       - name: Build Python distribution
         run: python3 -m build
-
-      - name: Build roboparty_proto wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf proto-src
-          git init -q proto-src
-          git -C proto-src remote add origin "$PROTO_REPO"
-          # Shallow fetch of one commit; retry because both mirrors rate-limit
-          # anonymous clones.
-          for attempt in 1 2 3; do
-            if git -C proto-src fetch --depth 1 origin "$PROTO_REF"; then
-              break
-            fi
-            if [ "$attempt" = 3 ]; then
-              echo "cannot fetch $PROTO_REPO at $PROTO_REF" >&2
-              exit 1
-            fi
-            sleep $((attempt * 5))
-          done
-          git -C proto-src checkout -q FETCH_HEAD
-          git -C proto-src log --oneline -1
-          # Keep this out of dist/ so dist/* stays the setuptools output only.
-          python3 proto-src/scripts/build_proto_wheel.py --outdir proto-dist
 
       - name: Verify roboparty_proto wheel
         shell: bash
@@ -143,4 +128,7 @@ jobs:
           set -euo pipefail
           ls -lh *.deb dist/* proto-dist/*.whl
           gh release upload "$GITHUB_REF_NAME" *.deb dist/* proto-dist/*.whl --clobber \
+            --repo "$GITHUB_REPOSITORY"
+          python3 scripts/release_notes.py --output release-notes.md
+          gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md \
             --repo "$GITHUB_REPOSITORY"

@@ -211,6 +211,109 @@ class ChunkSocket:
         return self.chunks.pop(0) if self.chunks else b""
 
 
+def test_decode_client_frame_handles_json_and_binary(fake_pb2):
+    _, envelope_module = fake_pb2
+    assert mock_server.decode_client_frame(b'{"type":"heartbeat"}') == {"type": "heartbeat"}
+
+    control = envelope_module.Envelope()
+    control.control.axes.add(axis=4, value=-0.5)
+    control.control.buttons.add(button=3, state=2, id=7)
+    decoded = mock_server.decode_client_frame(control.SerializeToString())
+    assert decoded["type"] == "control"
+    assert decoded["axes"] == [{"axis": 4, "value": -0.5}]
+    assert decoded["buttons"] == [{"button": 3, "state": 2, "id": 7}]
+
+    button = envelope_module.Envelope()
+    button.button.button = 3
+    button.button.state = 2
+    button.button.id = 7
+    decoded = mock_server.decode_client_frame(button.SerializeToString())
+    assert (decoded["button"], decoded["state"], decoded["id"]) == (3, 2, 7)
+
+    policy = envelope_module.Envelope()
+    policy.policy_command.name = "walk"
+    policy.policy_command.action = 1
+    decoded = mock_server.decode_client_frame(policy.SerializeToString())
+    assert (decoded["name"], decoded["action"]) == ("walk", 1)
+
+    reset = envelope_module.Envelope()
+    reset.reset.token = "jwt"
+    assert mock_server.decode_client_frame(reset.SerializeToString())["token"] == "jwt"
+
+    stop = envelope_module.Envelope()
+    stop.stop.status = "request"
+    stop.stop.request_id = "rid"
+    decoded = mock_server.decode_client_frame(stop.SerializeToString())
+    assert (decoded["status"], decoded["request_id"]) == ("request", "rid")
+
+    lease = envelope_module.Envelope()
+    lease.lease_command.action = 1
+    lease.lease_command.request_id = "rid"
+    decoded = mock_server.decode_client_frame(lease.SerializeToString())
+    assert (decoded["action"], decoded["request_id"]) == (1, "rid")
+
+    query = envelope_module.Envelope()
+    query.query.what = 1
+    decoded = mock_server.decode_client_frame(query.SerializeToString())
+    assert decoded["type"] == "query" and "axes" not in decoded
+
+    empty = envelope_module.Envelope()
+    empty.WhichOneof = lambda name: ""
+    assert mock_server.decode_client_frame(empty.SerializeToString()) is None
+    # Garbage that cannot be parsed as an Envelope is dropped.
+    assert mock_server.decode_client_frame(b"\x00\x01") is None
+
+
+def test_handle_frame_mirrors_the_lease_rules():
+    machine = mock_server.MockRobot()
+    state = {"leased": False}
+
+    denied = mock_server.handle_frame(
+        machine, state, {"type": "policy_command", "name": "walk", "action": 1})
+    assert denied == [{"type": "error", "code": "LEASE_REQUIRED",
+                       "message": "explicit lease.acquire required"}]
+
+    # policy stop is short-circuited before the lease check.
+    assert mock_server.handle_frame(
+        machine, state, {"type": "policy_command", "name": "walk", "action": 2}) == [
+        {"type": "policy_response", "name": "walk", "state": "STOPPED"}]
+    assert mock_server.handle_frame(
+        machine, state, {"type": "reset"})[0]["code"] == "LEASE_REQUIRED"
+
+    acquired = mock_server.handle_frame(machine, state, {"type": "lease.acquire"})
+    assert acquired[0]["status"] == "acquired"
+    assert state["leased"] is True
+
+    started = mock_server.handle_frame(
+        machine, state, {"type": "policy_command", "name": "walk", "action": 1})
+    assert started == [{"type": "policy_response", "name": "walk", "state": "RUNNING"}]
+    stopped = mock_server.handle_frame(
+        machine, state, {"type": "policy_command", "name": "walk", "action": 2})
+    assert stopped[0]["state"] == "STOPPED"
+    assert mock_server.handle_frame(machine, state, {"type": "reset"}) == [
+        {"type": "reset_response", "status": "ok"}]
+
+    # stop is short-circuited before the lease check.
+    assert mock_server.handle_frame(
+        machine, state, {"type": "stop", "request_id": "rid"})[0]["status"] == "stopped"
+
+    assert mock_server.handle_frame(machine, state, {"type": "lease.release"}) == [
+        {"type": "lease", "status": "released"}]
+    assert state["leased"] is False
+
+    # A busy or stopped acquire leaves the session without the lease.
+    machine.lease_status = "busy"
+    assert mock_server.handle_frame(machine, state, {"type": "lease.acquire"})[0][
+        "status"] == "busy"
+    assert state["leased"] is False
+    assert mock_server.handle_frame(
+        machine, state, {"type": "policy_command", "name": "walk", "action": 1})[0][
+        "code"] == "LEASE_REQUIRED"
+
+    # Fire-and-forget frames produce no reply.
+    assert mock_server.handle_frame(machine, state, {"type": "control"}) == []
+
+
 def test_read_request_handles_empty_and_split_bodies():
     assert mock_server.read_request(ChunkSocket([])) == (None, None)
     head, body = mock_server.read_request(ChunkSocket([
@@ -225,11 +328,31 @@ def test_read_request_handles_empty_and_split_bodies():
     assert truncated_head.startswith(b"POST ") and truncated_body == b"abc"
 
 
+def test_pair_code_document_matches_the_server_payload():
+    """The URI must parse exactly like one issued by rp_server: float seconds."""
+    robot = mock_server.MockRobot()
+    document = mock_server.pair_code_document(robot)
+    assert document["code"] == mock_server.PAIR_CODE
+    assert document["ttl"] == mock_server.PAIR_TTL
+    assert isinstance(document["expiresAt"], float)
+    assert document["expiresAt"] > time.time()
+
+    payload = pairing.parse_pairing_uri(document["uri"])
+    assert payload.code == mock_server.PAIR_CODE
+    assert payload.expires_at == int(document["expiresAt"] * 1000)
+    pairing.verify_pairing_payload(payload, robot.identity())
+
+
 def test_http_endpoints_answer_pairing_requests(machine):
     base = "http://127.0.0.1:{}".format(machine.port)
     with pytest.raises(urllib.error.HTTPError) as unknown:
         urllib.request.urlopen(urllib.request.Request(base + "/nope", data=b"{}", method="POST"))
     assert unknown.value.code == 404
+
+    code_request = urllib.request.Request(base + "/pair/code", data=b"", method="POST")
+    with urllib.request.urlopen(code_request) as response:
+        issued = json.loads(response.read().decode())
+    assert pairing.parse_pairing_uri(issued["uri"]).code == mock_server.PAIR_CODE
 
     key = pairing.generate_app_key()
     request = urllib.request.Request(

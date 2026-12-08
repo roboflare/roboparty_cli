@@ -312,7 +312,9 @@ def cmd_enable(ctx, args):
 
 
 def cmd_policy(ctx, args):
-    session, owned = _ensure_session(ctx, acquire=False)
+    # Starting a policy dispatches a command, so the server requires the lease.
+    # Stopping must never be gated on ownership (same rule as `move stop`).
+    session, owned = _ensure_session(ctx, acquire=args.action == "start")
     try:
         result = session.policy(args.name, args.action)
         ctx.emit(result)
@@ -344,7 +346,8 @@ def cmd_estop_clear(ctx, args):
 
 
 def cmd_reset(ctx, args):
-    session, owned = _ensure_session(ctx, acquire=False)
+    # reset is dispatched as a command, so ControlLease.dispatch demands the lease.
+    session, owned = _ensure_session(ctx, acquire=True)
     try:
         ctx.emit(session.reset())
     finally:

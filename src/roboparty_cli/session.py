@@ -23,6 +23,7 @@ class Session:
 
     def __init__(self, config, verify_identity=True):
         self.config = config
+        self._verify_identity = verify_identity
         self.transport = Transport(config, verify_identity=verify_identity)
         self.messages = queue.Queue()
         self.telemetry = {}
@@ -83,6 +84,56 @@ class Session:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+    @property
+    def disconnected(self):
+        """True once the receive loop ended, i.e. the socket is gone."""
+        return self._receive_thread is not None and not self._receive_thread.is_alive()
+
+    def _drop_transport(self):
+        """Stop the worker threads and close the socket without releasing."""
+        self._stop_heartbeat.set()
+        self.stop_jog()
+        self.leased = False
+        try:
+            self.transport.close()
+        except Exception:
+            pass
+        heartbeat = self._heartbeat_thread
+        if heartbeat and heartbeat.is_alive() and heartbeat is not threading.current_thread():
+            heartbeat.join(timeout=0.5)
+
+    def reconnect(self):
+        """Re-authenticate and reopen the socket after the server dropped us.
+
+        A paired app key yields a 900s JWT, so the token is discarded and a new
+        challenge login runs before the handshake. The lease is re-acquired when
+        this session held it, but the server may have granted it elsewhere in
+        the meantime.
+        """
+        if self._closed:
+            raise TransportError("session is closed")
+        with self._lock:
+            was_leased = self.leased
+            self._drop_transport()
+            receiver = self._receive_thread
+            if receiver and receiver.is_alive() and receiver is not threading.current_thread():
+                receiver.join(timeout=0.5)
+            if self.config.paired_login:
+                self.config.token = None
+                self.config.token_expires_at = None
+                self.config.paired_login = False
+            self.transport = Transport(self.config, verify_identity=self._verify_identity)
+            auth.ensure_token(self.config)
+            self.transport.connect()
+            self.identity = self.config.identity
+            self.last_error = None
+            self._receive_thread = threading.Thread(
+                target=self._receive_loop, name="roboparty-rx", daemon=True)
+            self._receive_thread.start()
+            if was_leased:
+                self.acquire()
+            return self
 
     def _warn(self, message):
         text = "warning: {}".format(message)
