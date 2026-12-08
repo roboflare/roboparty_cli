@@ -59,13 +59,17 @@ class Session:
         self._closed = True
         self._stop_heartbeat.set()
         self._jog_stop.set()
-        try:
-            if self.leased:
+        if self.leased:
+            # Both frames are best effort, but a failed neutral frame must not
+            # prevent the release: otherwise the robot stays leased until the TTL.
+            try:
                 self.send_control("stop")
+            except Exception as exc:
+                self._warn("could not send a neutral frame: {}".format(exc))
+            try:
                 self.release(wait=False)
-        except Exception as exc:
-            # Nothing can be sent when the link is already gone; say so instead of hiding it.
-            self._warn("could not send a neutral frame or release the lease: {}".format(exc))
+            except Exception as exc:
+                self._warn("could not release the lease: {}".format(exc))
         self.transport.close()
         for thread in (self._jog_thread, self._heartbeat_thread, self._receive_thread):
             if thread and thread.is_alive() and thread is not threading.current_thread():
@@ -159,6 +163,8 @@ class Session:
             raise ValueError("unknown button: {}".format(name))
         sequence = self.transport.next_sequence()
         if self.config.transport == "json":
+            # Fail fast instead of letting json_gateway drop an unknown key.
+            protocol.require_json_button(name)
             self._send(protocol.json_button(sequence, name, True))
             time.sleep(hold)
             self._send(protocol.json_button(sequence + 1, name, False))
@@ -169,15 +175,16 @@ class Session:
 
     # -- lease ---------------------------------------------------------
     def _lease_message(self, action):
-        """Lease frames follow the negotiated transport, not the default one."""
-        if self.config.transport == "json":
-            return protocol.json_lease(action)
-        return protocol.proto_lease(self.config, self.transport.next_sequence(), action)
+        """Lease frames are JSON text frames on both endpoints.
+
+        commands.proto: "WebSocket clients use the JSON lease messages instead."
+        A binary lease_command on /ws is routed into ControlLease.dispatch and
+        rejected with LEASE_REQUIRED, so the negotiated transport does not apply.
+        """
+        return protocol.json_lease(action)
 
     def _heartbeat_message(self):
-        if self.config.transport == "json":
-            return protocol.json_heartbeat()
-        return protocol.proto_lease(self.config, self.transport.next_sequence(), "heartbeat")
+        return protocol.json_heartbeat()
 
     @staticmethod
     def _is_lease(message):
@@ -189,7 +196,7 @@ class Session:
             return True
         self._send(self._lease_message("acquire"))
         message = self.recv_until(self._is_lease, timeout=timeout)
-        status = str(message.get("status", "")).lower()
+        status = protocol.normalise_status(message.get("status"))
         if message.get("code") == "CONTROL_STOPPED" or status == "stopped":
             self.stop_latched = True
             raise StoppedError("CONTROL_STOPPED: run 'estop-clear' before acquiring control")

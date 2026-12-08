@@ -14,6 +14,9 @@ authors = [{ name = "roboflare" }]
 dependencies = ["websockets>=10"]
 
 [project.optional-dependencies]
+# roboparty-proto is not published on PyPI: release.yml attaches the wheel built
+# from a pinned roboparty_rp_server commit, so install that wheel first (or pass
+# --find-links). Without it this extra cannot resolve.
 proto = ["roboparty-proto>=1.0.0"]
 test = ["pytest>=7", "pytest-cov>=4"]
 

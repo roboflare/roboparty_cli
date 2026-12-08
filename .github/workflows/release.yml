@@ -15,6 +15,14 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # roboparty-proto is not published on PyPI: the wheel is assembled from the
+  # generated bindings committed in roboparty_rp_server. Pin an immutable commit
+  # so every roboparty-cli release ships the same contract; override the repo
+  # (e.g. the gitee mirror) or the ref with repository variables.
+  PROTO_REPO: ${{ vars.ROBOPARTY_PROTO_REPO || 'https://github.com/roboflare/roboparty_rp_server.git' }}
+  PROTO_REF: ${{ vars.ROBOPARTY_PROTO_REF || '55b827f7e801a05313ee4d9a7aad67577423665a' }}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -31,6 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential dpkg-dev debhelper
+          python3 -m pip install --upgrade build
 
       - name: Build Debian package
         run: |
@@ -38,9 +47,83 @@ jobs:
           cp ../*.deb .
 
       - name: Build Python distribution
+        run: python3 -m build
+
+      - name: Build roboparty_proto wheel
+        shell: bash
         run: |
-          python3 -m pip install --upgrade build
-          python3 -m build
+          set -euo pipefail
+          rm -rf proto-src
+          git init -q proto-src
+          git -C proto-src remote add origin "$PROTO_REPO"
+          # Shallow fetch of one commit; retry because both mirrors rate-limit
+          # anonymous clones.
+          for attempt in 1 2 3; do
+            if git -C proto-src fetch --depth 1 origin "$PROTO_REF"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "cannot fetch $PROTO_REPO at $PROTO_REF" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          git -C proto-src checkout -q FETCH_HEAD
+          git -C proto-src log --oneline -1
+          # Keep this out of dist/ so dist/* stays the setuptools output only.
+          python3 proto-src/scripts/build_proto_wheel.py --outdir proto-dist
+
+      - name: Verify roboparty_proto wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh proto-dist
+          # Install it the way a robot would: no deps from the network for the
+          # wheel itself, then the protobuf runtime it declares.
+          python3 -m pip install --no-deps --force-reinstall proto-dist/*.whl
+          python3 -m pip install "protobuf>=4.21,<5" "tomli; python_version < '3.11'"
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:  # Python 3.9 / 3.10 runners
+              import tomli as tomllib
+
+          from roboparty.v1 import commands_pb2, envelope_pb2, responses_pb2
+
+          wheels = sorted(Path("proto-dist").glob("roboparty_proto-*.whl"))
+          assert len(wheels) == 1, f"expected one wheel, found {wheels}"
+          version = wheels[0].name.split("-")[1]
+
+          # The [proto] extra must be satisfiable by the wheel attached to this release.
+          extra = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          requirement = extra["project"]["optional-dependencies"]["proto"][0]
+          floor = re.search(r">=\s*([0-9][0-9.]*)", requirement).group(1)
+          as_tuple = lambda text: tuple(int(part) for part in text.split("."))
+          assert as_tuple(version) >= as_tuple(floor), (
+              f"roboparty_proto {version} does not satisfy the extra {requirement}")
+
+          # Smoke-test the contract the CLI builds against.
+          envelope = envelope_pb2.Envelope()
+          envelope.header.sequence = 7
+          envelope.control.axes.add(axis=commands_pb2.Axis.AXIS_RY, value=-0.5)
+          envelope.control.buttons.add(
+              button=commands_pb2.Button.BUTTON_A,
+              state=commands_pb2.ButtonState.BUTTON_STATE_DOWN,
+              id=7,
+          )
+          decoded = envelope_pb2.Envelope.FromString(envelope.SerializeToString())
+          assert decoded.WhichOneof("body") == "control"
+
+          statuses = set(
+              responses_pb2.LeaseResponse.DESCRIPTOR.fields_by_name["status"]
+              .enum_type.values_by_name
+          )
+          assert {"STATUS_ACQUIRED", "STATUS_BUSY", "STATUS_STOPPED"} <= statuses, statuses
+          print(f"roboparty_proto {version} verified")
+          PY
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -49,6 +132,7 @@ jobs:
           path: |
             *.deb
             dist/*
+            proto-dist/*.whl
 
       - name: Publish release
         # PAT with release / package write scope; stored only as ROBOFLARE_TOKEN.
@@ -57,6 +141,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ls -lh *.deb dist/*
-          gh release upload "$GITHUB_REF_NAME" *.deb dist/* --clobber \
+          ls -lh *.deb dist/* proto-dist/*.whl
+          gh release upload "$GITHUB_REF_NAME" *.deb dist/* proto-dist/*.whl --clobber \
             --repo "$GITHUB_REPOSITORY"

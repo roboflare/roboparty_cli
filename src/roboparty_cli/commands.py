@@ -176,7 +176,10 @@ def _telemetry_key(kind, message):
 
 def cmd_telemetry(ctx, args):
     wanted = {item.strip() for item in args.types.split(",") if item.strip()}
-    with Session(ctx.config) as session:
+    # Reuse the TUI's session: a second WebSocket would fight over the lease and
+    # would not see the shared telemetry buffer.
+    session, owned = _ensure_session(ctx, acquire=False)
+    try:
         try:
             # Servers that only stream to the lease holder would otherwise stay silent.
             session.acquire()
@@ -194,6 +197,8 @@ def cmd_telemetry(ctx, args):
                 seen.add(stamp)
                 ctx.emit(message)
             time.sleep(0.05)
+    finally:
+        _release_if_owned(session, owned)
     return 0
 
 

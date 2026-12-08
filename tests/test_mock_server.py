@@ -53,11 +53,14 @@ def wait_for(predicate, timeout=2.0):
 
 
 def test_build_parser_accepts_the_documented_flags():
-    args = mock_server.build_parser().parse_args(["--mock", "--port", "9000"])
+    parser = mock_server.build_parser()
+    args = parser.parse_args(["--mock", "--port", "9000"])
     assert args.mock is True
     assert args.port == 9000
     assert args.host == "127.0.0.1"
-    assert args.telemetry is False
+    # Telemetry is on by default so the documented telemetry recipe is not a no-op.
+    assert args.telemetry is True
+    assert parser.parse_args(["--no-telemetry"]).telemetry is False
 
 
 def test_http_endpoints_and_unknown_paths(machine):

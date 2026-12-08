@@ -1,4 +1,4 @@
-"""Offline mock rp_server for smoke tests (JSON transport) and the e2e harness."""
+"""Offline mock rp_server (text frames only) for smoke tests and the e2e harness."""
 
 from __future__ import annotations
 
@@ -106,14 +106,17 @@ def serve(host="127.0.0.1", port=0):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="roboparty-mock",
-        description="Offline mock rp_server: HTTP discovery plus the JSON /ws-json endpoint.",
+        description="Offline mock rp_server: HTTP discovery plus text-frame endpoints "
+                    "(/ws-json and /ws) for the JSON lease protocol.",
     )
     parser.add_argument("--mock", action="store_true",
                         help="accepted for compatibility with the documented dev_run.sh usage")
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9000, help="listen port (default 9000)")
-    parser.add_argument("--telemetry", action="store_true",
-                        help="push sample battery/imu frames on connect")
+    parser.add_argument("--telemetry", action="store_true", default=True,
+                        help="push sample battery/imu frames on connect (default)")
+    parser.add_argument("--no-telemetry", dest="telemetry", action="store_false",
+                        help="stay silent on connect, so telemetry has nothing to print")
     return parser
 
 

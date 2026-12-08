@@ -125,7 +125,7 @@ def test_close_warning_keeps_json_stdout_clean(monkeypatch, capsys):
     session.transport.send_error = OSError("cannot send")
     session.close()
     assert warned == []
-    assert "warning: could not send a neutral frame" in capsys.readouterr().err
+    assert "could not send a neutral frame" in capsys.readouterr().err
 
     plain = make_session(monkeypatch)
     plain.output = warned.append
@@ -133,6 +133,32 @@ def test_close_warning_keeps_json_stdout_clean(monkeypatch, capsys):
     plain.transport.send_error = OSError("cannot send")
     plain.close()
     assert any("could not send a neutral frame" in line for line in warned)
+
+    release_failure = make_session(monkeypatch, Config(json_output=True))
+    release_failure.output = warned.append
+    release_failure.leased = True
+
+    def failing_release(wait=True):
+        raise TransportError("no release")
+
+    monkeypatch.setattr(release_failure, "release", failing_release)
+    release_failure.close()
+    assert "could not release the lease" in capsys.readouterr().err
+
+
+def test_close_releases_the_lease_even_when_the_neutral_frame_fails(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session)
+    session.open(acquire=True)
+    assert session.leased is True
+
+    def no_neutral_frame(*args, **kwargs):
+        raise TransportError("cannot encode a neutral frame")
+
+    monkeypatch.setattr(session, "send_control", no_neutral_frame)
+    session.close()
+    assert session.leased is False
+    assert {"type": "lease.release"} in session.transport.sent
 
 
 def test_receive_loop_handles_timeouts_telemetry_and_errors(monkeypatch):
@@ -222,63 +248,63 @@ def test_recv_and_recv_until_handle_timeouts_and_errors(monkeypatch):
     session.close()
 
 
-def proto_lease_responder(session, statuses=None):
-    """Answer binary lease_command frames the way a roboparty.v1 server does."""
-    from conftest import Envelope, LeaseCommand
-
+def json_lease_responder(session, statuses=None, frame_type="lease"):
+    """Answer the JSON lease frames the CLI sends, on /ws-json and on /ws alike."""
     statuses = statuses or {}
+    default = {"lease.acquire": "acquired", "lease.release": "released",
+               "heartbeat": "heartbeat"}
     seen = []
 
     def on_send(message, transport):
-        raw = message.get("binary")
-        if raw is None:
+        kind = message.get("type")
+        if kind not in default:
             return
-        envelope = Envelope()
-        envelope.ParseFromString(raw)
-        if getattr(envelope, "_body", "") != "lease_command":
-            return
-        action = envelope.lease_command.action
-        seen.append(action)
-        if action in (LeaseCommand.ACTION_ACQUIRE, LeaseCommand.ACTION_RELEASE):
-            session.messages.put({
-                "type": "lease_response",
-                "status": statuses.get(action, "ACQUIRED"),
-                "ttl_ms": 3000,
-            })
+        seen.append(kind)
+        session.messages.put({
+            "type": frame_type,
+            "status": statuses.get(kind, default[kind]),
+        })
 
     on_send.seen = seen
     return on_send
 
 
-def test_proto_lease_uses_binary_lease_command(monkeypatch, fake_pb2):
-    from conftest import LeaseCommand
-
+def test_proto_lease_uses_json_text_frames(monkeypatch):
+    """A binary lease_command is rejected by the server, so proto still sends JSON."""
     proto = make_session(monkeypatch, Config(transport="proto"))
-    responder = proto_lease_responder(proto)
+    responder = json_lease_responder(proto)
     proto.transport.on_send = responder
     proto.open()
 
     assert proto.acquire() is True
-    assert responder.seen[0] == LeaseCommand.ACTION_ACQUIRE
-    assert all("binary" in message for message in proto.transport.sent)
+    assert responder.seen[0] == "lease.acquire"
+    assert proto.transport.sent[0] == {"type": "lease.acquire"}
+    assert all("binary" not in message for message in proto.transport.sent)
 
-    wait_for(lambda: LeaseCommand.ACTION_HEARTBEAT in responder.seen)
+    wait_for(lambda: "heartbeat" in responder.seen)
 
     assert proto.release(wait=True) is True
-    assert LeaseCommand.ACTION_RELEASE in responder.seen
+    assert "lease.release" in responder.seen
     assert proto.leased is False
     proto.close()
 
 
-def test_proto_lease_response_predicate_and_busy_error(monkeypatch, fake_pb2):
-    from conftest import LeaseCommand
-
+def test_proto_lease_accepts_status_enum_names(monkeypatch):
     assert session_module.Session._is_lease({"type": "lease"}) is True
     assert session_module.Session._is_lease({"type": "lease_response"}) is True
     assert session_module.Session._is_lease({"type": "heartbeat"}) is False
 
+    # responses.proto spells the enum STATUS_ACQUIRED; decoding must survive it.
+    prefixed = make_session(monkeypatch, Config(transport="proto"))
+    prefixed.transport.on_send = json_lease_responder(
+        prefixed, {"lease.acquire": "STATUS_ACQUIRED"}, frame_type="lease_response")
+    prefixed.open()
+    assert prefixed.acquire() is True
+    prefixed.close()
+
     busy = make_session(monkeypatch, Config(transport="proto"))
-    busy.transport.on_send = proto_lease_responder(busy, {LeaseCommand.ACTION_ACQUIRE: "BUSY"})
+    busy.transport.on_send = json_lease_responder(
+        busy, {"lease.acquire": "STATUS_BUSY"}, frame_type="lease_response")
     busy.open()
     with pytest.raises(LeaseError):
         busy.acquire()
@@ -286,7 +312,8 @@ def test_proto_lease_response_predicate_and_busy_error(monkeypatch, fake_pb2):
     busy.close()
 
     stopped = make_session(monkeypatch, Config(transport="proto"))
-    stopped.transport.on_send = proto_lease_responder(stopped, {LeaseCommand.ACTION_ACQUIRE: "STOPPED"})
+    stopped.transport.on_send = json_lease_responder(
+        stopped, {"lease.acquire": "STATUS_STOPPED"}, frame_type="lease_response")
     stopped.open()
     with pytest.raises(StoppedError):
         stopped.acquire()
@@ -357,11 +384,16 @@ def test_control_button_and_proto_paths(monkeypatch, fake_pb2):
     assert session.transport.sent[2]["btn_a"] is False
     with pytest.raises(ValueError):
         session.press_button("nope")
+    with pytest.raises(ProtoDependencyError, match="only available with --transport proto"):
+        session.press_button("ls")
+    with pytest.raises(ProtoDependencyError, match="only available with --transport proto"):
+        session.press_button("mode")
 
     proto = make_session(monkeypatch, Config(transport="proto"))
     proto.open()
     proto.send_control("back")
     proto.press_button("b", hold=0)
+    proto.press_button("ls", hold=0)
     assert all("binary" in message for message in proto.transport.sent)
     session.close()
     proto.close()

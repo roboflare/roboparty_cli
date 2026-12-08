@@ -57,7 +57,7 @@
 
 `roboparty` gives every operator the same control shape — authenticate, acquire a lease, send framed input, read telemetry, then release — while the transport layer decides whether frames are JSON or protobuf:
 
-- 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` frames with subprotocol `roboparty.v2.proto`.
+- 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` frames with subprotocol `roboparty.v2.proto` (lease and heartbeat stay JSON text frames on both).
 - 🔏 **Fail-closed security** — Bearer token in headers only, mandatory TLS SPKI pin for remote hosts, hostname verification always on, no trust-all fallback.
 - 🎮 **Shared session** — one-shot commands and the TUI share `Session`: lease ownership, background heartbeat (`1s`), input refresh (`20Hz`) and a telemetry buffer.
 - 🛑 **Explicit stop semantics** — `estop` latches a software stop; `estop-clear` clears it (the TUI reacquires control, one-shot commands must run `lease acquire` again). `move stop` is never gated on the lease. `reset` is admin-only and is *not* an emergency stop.
@@ -121,9 +121,14 @@ The flow is fail-closed: identity pin verification precedes WSS connection, and 
 ## 🚀 Quick start
 
 ```bash
-# 1. install (add protobuf mode when you need policy/reset)
+# 1. install (the JSON transport needs nothing else)
 python3 -m pip install -e .
-python3 -m pip install -e '.[proto]'
+
+# optional: protobuf mode (policy/reset) needs the roboparty_proto wheel first.
+# It is not on PyPI; each release attaches it as an asset. Install the downloaded
+# wheel (it requires Python >= 3.10), then the extra:
+#   python3 -m pip install ./roboparty_proto-*-py3-none-any.whl
+#   python3 -m pip install -e '.[proto]'
 
 # 2. configure the control plane
 export RP_SERVICE_TOKEN='<32+ char service token or paired App JWT>'
@@ -192,6 +197,8 @@ roboparty board set-zero
 ```
 
 > `policy` and `reset` are exposed only on binary `/ws`; they require `--transport proto`. `reset` additionally requires `admin` scope and clears motor errors — it is not an emergency stop.
+>
+> `button` accepts 17 names, but the JSON gateway maps only 12 (`a`, `b`, `x`, `y`, `lb`, `rb`, `ltb`, `rtb`, `du`, `dd`, `dl`, `dr`). `ls`, `rs`, `start`, `select` and `mode` exist only on the protobuf path; on `--transport json` they fail fast with exit `7` instead of being dropped silently.
 
 <div align="right">
 
@@ -245,7 +252,9 @@ export ROBOPARTY_TLS_PIN='<spki-sha256>'
 **Method A — editable install:**
 
 ```bash
-python3 -m pip install -e '.[proto]'
+python3 -m pip install -e .
+# protobuf mode (optional): install the roboparty_proto wheel first, then
+# python3 -m pip install -e '.[proto]'
 ```
 
 **Method B — Debian package:**
@@ -275,9 +284,13 @@ scripts/dev_run.sh --mock --port 9000
 # in another shell (loopback needs no pin, plain ws:// needs --insecure-local)
 roboparty --insecure-local --token dev health
 roboparty --insecure-local --token dev move forward --duration 1
+roboparty --insecure-local --token dev telemetry --duration 3
+roboparty --insecure-local --token dev --transport proto lease acquire
 ```
 
-> The mock speaks the JSON transport only. Protobuf smoke tests need the real `roboparty_rp_server` plus `roboparty-proto`.
+> The mock pushes sample `battery` / `imu` frames on connect, so the telemetry command prints something; pass `--no-telemetry` to `dev_run.sh` for a silent server.
+>
+> The mock only decodes text frames. Lease and heartbeat are JSON on `/ws` too, which is why the proto `lease acquire` above works against it; `control`, `button`, `policy` and `reset` are binary `Envelope` bodies and need the real `roboparty_rp_server` plus the `roboparty_proto` wheel.
 
 ### 4. Production deployment
 
@@ -291,6 +304,7 @@ export ROBOPARTY_TRANSPORT='proto'
 - Use `read` scope for query commands and `control` for movement; `admin` is only needed for `reset`.
 - Rotate the service token through `RP_SERVICE_TOKEN`; pairing revocation invalidates App JWTs immediately.
 - Prefer `--transport proto` on the robot when `roboparty_proto` is installed; keep `/ws-json` for lightweight diagnostics.
+- Lease and heartbeat are JSON text frames on **both** endpoints; only `control`, `button`, `stop`, `policy_command` and `reset` use the binary `Envelope` on `/ws`.
 
 > A successful `estop` is a **software** stop only. Verify motor and physical E-stop state out of band before approaching the robot.
 
@@ -299,10 +313,10 @@ export ROBOPARTY_TRANSPORT='proto'
 `GET /identity` is fetched once per `Config` and cached. It returns `serial`, `model`, `machineId` and `spkiSha256` / `tlsSpkiSha256`. The CLI pins the peer certificate's SPKI during the TLS handshake and additionally compares the identity fields before opening any WebSocket.
 
 ```bash
-roboparty identity --json
+roboparty --json identity
 ```
 
-> A pin mismatch aborts before any control frame is sent. Missing pin on a non-loopback host is also a hard failure.
+> A pin mismatch aborts before any control frame is sent. A missing pin on a non-loopback host is rejected before the TLS handshake, so no request reaches the robot.
 
 ### 6. TLS trust & local debug
 
@@ -325,7 +339,8 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 ### 8. Intranet / air-gapped deployment
 
 - Copy the wheel (`dist/*.whl`) or the `.deb` into the robot; install with `pip install` or `dpkg -i`.
-- For protobuf mode, also stage `roboparty_proto-1.0.0-py3-none-any.whl` from the rp_server release.
+- The `.deb` ships only `roboparty_cli` and the `/usr/bin/roboparty` launcher; it never contains protobuf bindings.
+- For protobuf mode, also stage the `roboparty_proto-*.whl` release asset. `.github/workflows/release.yml` builds it from a pinned `roboparty_rp_server` commit with that repo's `scripts/build_proto_wheel.py` and attaches it next to the CLI artifacts; move the pin (repository variable `ROBOPARTY_PROTO_REF`) only when the contract changes.
 - Supply the TLS pin from the out-of-band pairing URI; do not rely on a public CA in an air-gapped network.
 - Use `ROBOPARTY_TRANSPORT=json` if the protobuf wheel cannot be delivered.
 
@@ -349,7 +364,7 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 
 | Command | Effect |
 |---|---|
-| `scripts/dev_run.sh --mock --port 9000` | Start the bundled mock rp_server for offline protocol checks (JSON transport). |
+| `scripts/dev_run.sh --mock --port 9000` | Start the bundled mock rp_server for offline checks; it pushes sample telemetry and accepts text frames on both `/ws-json` and `/ws`. |
 | `roboparty health && roboparty identity` | Verify HTTP discovery and TLS pin resolution. |
 | `TERM=xterm-256color roboparty` | Manually exercise TUI history, jog, estop and lease release. |
 | `roboparty --transport proto policy start --name walk` | Verify protobuf-only commands when the wheel is installed. |
@@ -384,8 +399,10 @@ Two endpoints are supported; they are selected by `--transport`.
 
 | Endpoint | Frames | Commands | Notes |
 |---|---|---|---|
-| `/ws-json` | text JSON | `control`, `lease.*`, `stop`, telemetry | Default; no protobuf dependency. |
-| `/ws` | binary `Envelope` | `control`, `button`, `lease_command`, `stop`, `policy_command`, `reset` | Requires `roboparty_proto` and subprotocol `roboparty.v2.proto`. |
+| `/ws-json` | text JSON | `control`, `lease.*`, `heartbeat`, `stop`, telemetry | Default; no protobuf dependency. |
+| `/ws` | binary `Envelope` + text JSON | `control`, `button`, `stop`, `policy_command`, `reset` (binary); `lease.*`, `heartbeat` (text JSON) | Requires `roboparty_proto` and subprotocol `roboparty.v2.proto`. |
+
+> Lease frames stay JSON on `/ws` on purpose: the server routes any other binary body into the control-lease handler and answers `LEASE_REQUIRED`, so a binary `lease_command` can never acquire control over WebSocket.
 
 > Echoed `conn` / `query` frames are decoded but never sent by the CLI.
 
@@ -432,11 +449,12 @@ Binary mode builds `Envelope` messages with `header.timestamp_ms`, `header.seque
 | Body | CLI use |
 |---|---|
 | `control` / `button` | joystick and button frames. |
-| `lease_command` | `lease acquire` / `release` / heartbeat on binary `/ws`. |
 | `query` | decoded only; the CLI uses HTTP discovery instead. |
 | `policy_command` | `policy start` / `stop`. |
 | `stop` | latched software stop and clear. |
 | `reset` | admin-only motor error clear. |
+
+> `lease_command` is deliberately not built: `commands.proto` reserves it for stream transports (serial/Bluetooth), and a binary lease body on `/ws` is rejected with `LEASE_REQUIRED`. Lease and heartbeat travel as JSON text frames.
 
 <div align="right">
 
@@ -469,7 +487,7 @@ This repository ships the Python client. Other language clients are maintained u
 
 | Language | Install | Package / module |
 |---|---|---|
-| Python | `pip install -e '.[proto]'` | `roboparty_cli` |
+| Python | `python3 -m pip install -e .` | `roboparty_cli` (protobuf mode: install the `roboparty_proto` wheel first, then `-e '.[proto]'`) |
 | Python (CLI) | `python3 -m pip install -e .` | `roboparty` console script |
 | Board SDK | `sudo dpkg -i roboparty-py-example_*.deb` | `/opt/roboparty/sample` |
 
@@ -523,7 +541,7 @@ Clients in other languages are maintained upstream and follow the same protocol 
 - **Tokens** — headers only; never in URLs, logs or `README` examples.
 
 ```bash
-roboparty identity --json | jq -r '.tlsSpkiSha256 // .spkiSha256'
+roboparty --json identity | jq -r '.tlsSpkiSha256 // .spkiSha256'
 ```
 
 <div align="right">

@@ -29,11 +29,31 @@ _BUTTON_ENUM = {
     "dl": "BUTTON_DL", "dr": "BUTTON_DR", "start": "BUTTON_START",
     "select": "BUTTON_SELECT", "mode": "BUTTON_MODE",
 }
+# json_gateway._BUTTONS only maps these twelve keys; anything else is dropped
+# by the gateway without an error, so the CLI refuses them up front.
 _JSON_BUTTON_KEY = {
     "a": "btn_a", "b": "btn_b", "x": "btn_x", "y": "btn_y",
     "lb": "btn_lb", "rb": "btn_rb", "ltb": "btn_lt", "rtb": "btn_rt",
     "du": "dpad_up", "dd": "dpad_down", "dl": "dpad_left", "dr": "dpad_right",
 }
+JSON_BUTTON_NAMES = tuple(name for name in BUTTON_NAMES if name in _JSON_BUTTON_KEY)
+
+
+def require_json_button(name):
+    """Raise unless the JSON gateway knows this button name."""
+    if name not in _JSON_BUTTON_KEY:
+        raise ProtoDependencyError(
+            "button {!r} is only available with --transport proto "
+            "(the JSON gateway supports: {})".format(name, ", ".join(JSON_BUTTON_NAMES)))
+    return name
+
+
+def normalise_status(value):
+    """Map `STATUS_ACQUIRED` and `acquired` onto the same lowercase token."""
+    text = str(value or "").strip().upper()
+    if text.startswith("STATUS_"):
+        text = text[len("STATUS_"):]
+    return text.lower()
 
 
 def now_ms():
@@ -104,22 +124,15 @@ def json_stop(status, request_id=None):
     return message
 
 
-def json_skill(action_id, request_id=None, sequence=0):
-    return {
-        "type": "skill_action",
-        "action_id": action_id,
-        "request_id": request_id or secrets.token_hex(8),
-        "sequence": int(sequence),
-    }
-
-
 def _pb2():
     try:
         from roboparty.v1 import commands_pb2, envelope_pb2
     except ImportError as exc:
         raise ProtoDependencyError(
-            "protobuf mode requires the roboparty_proto wheel: "
-            "pip install 'roboparty-cli[proto]' or install roboparty-proto>=1.0.0"
+            "protobuf mode requires the roboparty_proto wheel, which is not published "
+            "on PyPI: install the roboparty_proto-*.whl attached to the roboparty-cli "
+            "release (or build it with roboparty_rp_server's build_proto_wheel.py), then "
+            "use the '.[proto]' extra. The Debian package does not ship these bindings."
         ) from exc
     return commands_pb2, envelope_pb2
 
@@ -166,21 +179,6 @@ def proto_button(config, sequence, name, pressed):
     return env
 
 
-def proto_lease(config, sequence, action):
-    commands_pb2, _ = _pb2()
-    actions = {
-        "acquire": commands_pb2.LeaseCommand.ACTION_ACQUIRE,
-        "release": commands_pb2.LeaseCommand.ACTION_RELEASE,
-        "heartbeat": commands_pb2.LeaseCommand.ACTION_HEARTBEAT,
-        "stop": commands_pb2.LeaseCommand.ACTION_STOP,
-        "clear_stop": commands_pb2.LeaseCommand.ACTION_CLEAR_STOP,
-    }
-    env = _new_envelope(config, sequence)
-    env.lease_command.action = actions[action]
-    env.lease_command.request_id = secrets.token_hex(8)
-    return env
-
-
 def proto_stop(config, sequence, status, request_id=None):
     env = _new_envelope(config, sequence)
     env.stop.status = status
@@ -199,30 +197,9 @@ def proto_policy(config, sequence, name, action):
     return env
 
 
-def proto_query(config, sequence, what):
-    commands_pb2, _ = _pb2()
-    values = {
-        "conn": commands_pb2.Query.WHAT_CONN,
-        "sysinfo": commands_pb2.Query.WHAT_SYSINFO,
-        "policy": commands_pb2.Query.WHAT_POLICY,
-        "errors": commands_pb2.Query.WHAT_ERRORS,
-    }
-    env = _new_envelope(config, sequence)
-    env.query.what = values[what]
-    return env
-
-
 def proto_reset(config, sequence, token=""):
     env = _new_envelope(config, sequence)
     env.reset.token = token
-    return env
-
-
-def proto_skill(config, sequence, action_id, request_id=None):
-    env = _new_envelope(config, sequence)
-    env.skill_action.action_id = action_id
-    env.skill_action.request_id = request_id or secrets.token_hex(8)
-    env.skill_action.sequence = int(sequence)
     return env
 
 
@@ -340,9 +317,11 @@ def error_from_message(message):
     if message.get("type") == "error":
         return server_error(message.get("code"), message.get("message", "server error"))
     if message.get("type") in ("lease", "lease_response"):
-        status = str(message.get("status", "")).upper()
-        if status in ("BUSY", "CONTROL_BUSY"):
+        # responses.proto spells these STATUS_BUSY / STATUS_STOPPED; the JSON
+        # gateway spells them busy / stopped.
+        status = normalise_status(message.get("status"))
+        if status in ("busy", "control_busy"):
             return LeaseError("CONTROL_BUSY: another controller owns the robot")
-        if status in ("STOPPED", "CONTROL_STOPPED"):
+        if status in ("stopped", "control_stopped"):
             return StoppedError("CONTROL_STOPPED: clear the software stop latch before acquiring")
     return None

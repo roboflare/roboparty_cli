@@ -129,8 +129,20 @@ def test_build_ssl_context_uses_a_pinned_context(monkeypatch):
     assert context.check_hostname is True and context.verify_mode == ssl.CERT_REQUIRED
 
 
-# -- real self-signed TLS ---------------------------------------------
+def test_remote_host_without_pin_fails_before_any_network_io(monkeypatch):
+    """The pin requirement must be decided before TLS or HTTP leaves the process."""
 
+    def urlopen(*args, **kwargs):
+        raise AssertionError("no network I/O is allowed without a pin")
+
+    monkeypatch.setattr(auth.urllib.request, "urlopen", urlopen)
+    with pytest.raises(AuthError, match="require --tls-pin"):
+        auth.fetch_identity(Config(host="192.0.2.10", timeout=1))
+    with pytest.raises(AuthError, match="require --tls-pin"):
+        auth.verify_identity(Config(host="robot.example", timeout=1))
+
+
+# -- real self-signed TLS ---------------------------------------------
 
 @pytest.fixture(autouse=True)
 def _bypass_http_proxies(monkeypatch):

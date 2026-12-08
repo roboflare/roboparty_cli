@@ -13,3 +13,9 @@ Description: Python CLI and TUI for RoboParty ROBOTO ORIGIN robots
  Provides authenticated JSON/protobuf control of roboparty_rp_server,
  including telemetry, movement, safety commands and an interactive curses
  interface for RK3588/RDK based robots.
+ .
+ The JSON transport works out of the box. The protobuf transport additionally
+ requires the roboparty_proto wheel, which is not published on PyPI and is not
+ shipped in this package: install the wheel attached to the roboparty-cli
+ release (built with roboparty_rp_server's scripts/build_proto_wheel.py)
+ alongside this package.

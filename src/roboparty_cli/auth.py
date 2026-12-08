@@ -142,6 +142,10 @@ def build_ssl_context(config):
 
 def fetch_identity(config, context=None):
     """Fetch and cache GET /identity, enforcing the configured TLS pin."""
+    expected = normalise_pin(config.tls_pin)
+    # Fail closed before any TLS handshake or HTTP request leaves the process.
+    if not expected and not config.loopback:
+        raise AuthError("remote connections require --tls-pin (or ROBOPARTY_TLS_PIN)")
     if config.identity is not None:
         return config.identity
     context = build_ssl_context(config) if context is None else context
@@ -158,7 +162,6 @@ def fetch_identity(config, context=None):
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise TransportError("cannot read /identity: {}".format(exc))
 
-    expected = normalise_pin(config.tls_pin)
     observed = (
         normalise_pin(identity.get("tlsSpkiSha256"))
         or normalise_pin(identity.get("spkiSha256"))
@@ -168,8 +171,6 @@ def fetch_identity(config, context=None):
         raise AuthError("TLS pin mismatch: expected {}, server reported {}".format(expected, observed))
     if expected and not observed:
         raise AuthError("robot identity does not expose a TLS SPKI pin")
-    if not expected and not config.loopback:
-        raise AuthError("remote connections require --tls-pin (or ROBOPARTY_TLS_PIN)")
     if not expected:
         print("warning: no TLS pin configured; trusting CA only (local debug)", file=sys.stderr)
     config.identity = identity

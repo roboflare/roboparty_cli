@@ -210,6 +210,33 @@ def test_telemetry_warns_when_the_lease_is_held_elsewhere(monkeypatch):
     assert any("CONTROL_BUSY" in line for line in errors)
 
 
+def test_telemetry_reuses_the_shared_session(monkeypatch):
+    created = []
+
+    class RecordingSession(FakeSession):
+        def __init__(self, config, verify_identity=True):
+            super().__init__(config, verify_identity)
+            created.append(self)
+
+    monkeypatch.setattr(commands, "Session", RecordingSession)
+    clocks = iter([0.0, 0.0, 0.01, 0.02])
+    monkeypatch.setattr(commands.time, "monotonic", lambda: next(clocks, 1.0))
+    monkeypatch.setattr(commands.time, "sleep", lambda seconds: None)
+
+    shared = RecordingSession(Config())
+    created.clear()
+    result, output = dispatch(Config(), ["telemetry", "--duration", "0.01"], session=shared)
+    assert result == 0 and output
+    assert created == [], "a shared session must not spawn a second WebSocket"
+    assert ("acquire",) in shared.calls
+    assert shared.closed is False
+
+    clocks = iter([0.0, 0.0, 0.01])
+    result, output = dispatch(Config(), ["telemetry", "--duration", "0.01"])
+    assert result == 0 and output
+    assert created and created[0].closed is True
+
+
 def test_lease_commands_with_one_shot_and_shared_sessions(monkeypatch):
     monkeypatch.setattr(commands, "Session", FakeSession)
     result, output = dispatch(Config(), ["lease", "status"])

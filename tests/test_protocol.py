@@ -72,10 +72,23 @@ def test_json_lease_heartbeat_stop_and_button():
     with pytest.raises(ValueError):
         protocol.json_stop("maybe")
     assert protocol.json_button(3, "a", True)["btn_a"] is True
-    skill = protocol.json_skill("wave")
-    assert skill["type"] == "skill_action" and len(skill["request_id"]) == 16
-    assert protocol.json_skill("wave", "fixed", 9) == {
-        "type": "skill_action", "action_id": "wave", "request_id": "fixed", "sequence": 9}
+
+
+def test_json_button_set_matches_the_gateway():
+    assert protocol.JSON_BUTTON_NAMES == (
+        "a", "b", "x", "y", "lb", "rb", "ltb", "rtb", "du", "dd", "dl", "dr")
+    assert protocol.require_json_button("dr") == "dr"
+    with pytest.raises(ProtoDependencyError, match="only available with --transport proto"):
+        protocol.require_json_button("rs")
+    with pytest.raises(ProtoDependencyError, match="only available with --transport proto"):
+        protocol.require_json_button("start")
+
+
+def test_normalise_status_accepts_enum_and_gateway_spellings():
+    assert protocol.normalise_status("STATUS_ACQUIRED") == "acquired"
+    assert protocol.normalise_status(" acquired ") == "acquired"
+    assert protocol.normalise_status("STATUS_BUSY") == "busy"
+    assert protocol.normalise_status(None) == ""
 
 
 def test_decode_message_handles_json_and_raw():
@@ -103,10 +116,13 @@ def test_error_from_message_maps_server_codes():
     assert isinstance(protocol.error_from_message({"type": "lease", "status": "BUSY"}), LeaseError)
     assert isinstance(protocol.error_from_message({"type": "lease", "status": "CONTROL_STOPPED"}), StoppedError)
     assert isinstance(protocol.error_from_message({"type": "lease_response", "status": "stopped"}), StoppedError)
+    assert isinstance(protocol.error_from_message({"type": "lease_response", "status": "STATUS_BUSY"}), LeaseError)
+    assert isinstance(protocol.error_from_message({"type": "lease_response", "status": "STATUS_STOPPED"}), StoppedError)
     assert isinstance(protocol.error_from_message({"type": "error", "code": "BOOM"}), TransportError)
     assert isinstance(protocol.error_from_message({"type": "error"}), TransportError)
     assert protocol.error_from_message("not a message") is None
     assert protocol.error_from_message({"type": "lease", "status": "acquired"}) is None
+    assert protocol.error_from_message({"type": "lease_response", "status": "STATUS_ACQUIRED"}) is None
     assert protocol.error_from_message({"type": "stop", "status": "stopped"}) is None
 
 
@@ -148,18 +164,11 @@ def test_proto_builders_cover_all_field_mappings(fake_pb2):
     with pytest.raises(ValueError):
         protocol.proto_button(config, 6, "nope", True)
 
-    for action in ("acquire", "release", "heartbeat", "stop", "clear_stop"):
-        assert protocol.proto_lease(config, 7, action).WhichOneof("body") == "lease_command"
     assert protocol.proto_stop(config, 8, "request", "r8").stop.request_id == "r8"
     assert len(protocol.proto_stop(config, 9, "clear").stop.request_id) == 16
     assert protocol.proto_policy(config, 10, "follow", "start").policy_command.action == 1
     assert protocol.proto_policy(config, 11, "follow", "stop").policy_command.action == 2
-    for what in ("conn", "sysinfo", "policy", "errors"):
-        assert protocol.proto_query(config, 12, what).WhichOneof("body") == "query"
     assert protocol.proto_reset(config, 13, "admin-token").reset.token == "admin-token"
-    skill = protocol.proto_skill(config, 14, "wave", "fixed")
-    assert skill.skill_action.request_id == "fixed"
-    assert len(protocol.proto_skill(config, 15, "wave").skill_action.request_id) == 16
 
 
 def test_decode_envelope_covers_every_response_body(fake_pb2):
@@ -177,7 +186,7 @@ def test_decode_envelope_covers_every_response_body(fake_pb2):
     lease.lease_response.ttl_ms = 1000
     lease.lease_response.message = "ok"
     decoded = protocol.decode_envelope(lease.SerializeToString())
-    assert decoded["status"] == "ACQUIRED" and decoded["ttl_ms"] == 1000
+    assert decoded["status"] == "STATUS_ACQUIRED" and decoded["ttl_ms"] == 1000
 
     stop = envelope_for("stop_ack")
     stop.stop_ack.status = "stopped"

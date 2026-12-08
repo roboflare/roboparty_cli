@@ -88,8 +88,17 @@ class Message:
 
 
 class LeaseResponse(Message):
+    # Names copied from the authoritative responses.proto: STATUS_BUSY, not BUSY.
     DESCRIPTOR = MessageDescriptor({
-        "status": FieldDescriptor(EnumType({1: "ACQUIRED", 2: "BUSY", 3: "STOPPED"})),
+        "status": FieldDescriptor(EnumType({
+            1: "STATUS_ACQUIRED",
+            2: "STATUS_RELEASED",
+            3: "STATUS_HEARTBEAT",
+            4: "STATUS_STOPPED",
+            5: "STATUS_CLEARED",
+            6: "STATUS_BUSY",
+            7: "STATUS_ERROR",
+        })),
     })
 
 
@@ -184,31 +193,16 @@ class ButtonState:
     BUTTON_STATE_DOWN = 1
 
 
-class LeaseCommand:
-    ACTION_ACQUIRE = 1
-    ACTION_RELEASE = 2
-    ACTION_HEARTBEAT = 3
-    ACTION_STOP = 4
-    ACTION_CLEAR_STOP = 5
-
-
 class PolicyCommand:
     ACTION_START = 1
     ACTION_STOP = 2
-
-
-class Query:
-    WHAT_CONN = 1
-    WHAT_SYSINFO = 2
-    WHAT_POLICY = 3
-    WHAT_ERRORS = 4
 
 
 @pytest.fixture
 def fake_pb2(monkeypatch):
     """Install minimal stand-ins for roboparty.v1's generated protobuf modules."""
     commands = types.ModuleType("roboparty.v1.commands_pb2")
-    for name in ("Axis", "Button", "ButtonState", "LeaseCommand", "PolicyCommand", "Query"):
+    for name in ("Axis", "Button", "ButtonState", "PolicyCommand"):
         setattr(commands, name, globals()[name])
 
     envelope = types.ModuleType("roboparty.v1.envelope_pb2")

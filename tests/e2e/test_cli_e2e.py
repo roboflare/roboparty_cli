@@ -47,6 +47,17 @@ def test_lease_acquire_over_real_websocket(robot):
     )
 
 
+def test_proto_transport_leases_with_json_frames(robot):
+    """The server only accepts JSON lease frames on /ws; a binary body gets LEASE_REQUIRED."""
+    result = run_cli(robot, "--json", "--transport", "proto", "lease", "acquire")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"status": "acquired"}
+    assert any(request["path"] == "/ws" for request in robot.ws_requests)
+    # The mock only records text frames it can parse, so this proves the frame was JSON.
+    assert {"type": "lease.acquire"} in robot.messages
+    assert {"type": "lease.release"} in robot.messages
+
+
 def test_move_sends_control_then_stop(robot):
     result = run_cli(robot, "move", "forward", "--duration", "0.1", "--speed", "0.5")
     assert result.returncode == 0, result.stderr
