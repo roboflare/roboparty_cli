@@ -1,0 +1,293 @@
+"""Long-lived session shared by one-shot commands and the interactive TUI."""
+
+from __future__ import annotations
+
+import queue
+import secrets
+import threading
+import time
+
+from . import protocol
+from .errors import ProtoDependencyError, StoppedError, TransportError, server_error
+from .transport import Transport
+
+HEARTBEAT_INTERVAL = 1.0
+INPUT_INTERVAL = 0.05
+TELEMETRY_TYPES = ("imu", "battery", "motors")
+
+
+class Session:
+    """A single WebSocket connection with lease ownership and input refresh."""
+
+    def __init__(self, config, verify_identity=True):
+        self.config = config
+        self.transport = Transport(config, verify_identity=verify_identity)
+        self.messages = queue.Queue()
+        self.telemetry = {}
+        self.leased = False
+        self.stop_latched = False
+        self.last_error = None
+        self.identity = None
+        self.output = print
+        self._receive_thread = None
+        self._heartbeat_thread = None
+        self._jog_thread = None
+        self._jog_direction = None
+        self._jog_speed = 1.0
+        self._jog_stop = threading.Event()
+        self._stop_heartbeat = threading.Event()
+        self._closed = False
+        self._lock = threading.RLock()
+
+    # -- lifecycle -----------------------------------------------------
+    def open(self, acquire=False):
+        if self._closed:
+            raise TransportError("session is closed")
+        self.transport.connect()
+        self.identity = self.config.identity
+        self._receive_thread = threading.Thread(target=self._receive_loop, name="roboparty-rx", daemon=True)
+        self._receive_thread.start()
+        if acquire:
+            self.acquire()
+        return self
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_heartbeat.set()
+        self._jog_stop.set()
+        try:
+            if self.leased:
+                self.send_control("stop")
+                self.release(wait=False)
+        except Exception:
+            pass
+        self.transport.close()
+        for thread in (self._jog_thread, self._heartbeat_thread, self._receive_thread):
+            if thread and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=0.5)
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    # -- receiving -----------------------------------------------------
+    def _receive_loop(self):
+        while not self._closed:
+            try:
+                message = self.transport.recv(timeout=0.5)
+            except TimeoutError:
+                continue
+            except TransportError as exc:
+                self.last_error = str(exc)
+                break
+            if message is None:
+                continue
+            self.messages.put(message)
+            if message.get("type") in TELEMETRY_TYPES:
+                with self._lock:
+                    self.telemetry[message["type"]] = message
+            if message.get("type") == "error":
+                self.last_error = "{}: {}".format(message.get("code"), message.get("message"))
+
+    def recv(self, timeout=None):
+        try:
+            return self.messages.get(timeout=self.config.timeout if timeout is None else timeout)
+        except queue.Empty:
+            raise TimeoutError("timed out waiting for a server response")
+
+    def recv_until(self, predicate, timeout=None):
+        """Wait for a matching message; keep unmatched messages queued."""
+        deadline = time.monotonic() + (self.config.timeout if timeout is None else timeout)
+        skipped = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                for message in skipped:
+                    self.messages.put(message)
+                raise TimeoutError("timed out waiting for a server response")
+            try:
+                message = self.messages.get(timeout=remaining)
+            except queue.Empty:
+                for item in skipped:
+                    self.messages.put(item)
+                raise TimeoutError("timed out waiting for a server response")
+            skipped.append(message)
+            error = protocol.error_from_message(message)
+            if error:
+                for item in skipped:
+                    self.messages.put(item)
+                raise error
+            if predicate(message):
+                return message
+
+    def telemetry_snapshot(self):
+        with self._lock:
+            return dict(self.telemetry)
+
+    # -- sending -------------------------------------------------------
+    def _send(self, message):
+        protocol.send_message(self.transport, message)
+
+    def _control_message(self, direction, speed=1.0, buttons=None):
+        axes = protocol.direction_axes(direction, speed)
+        sequence = self.transport.next_sequence()
+        if self.config.transport == "json":
+            return protocol.json_control(sequence, axes=axes, buttons=buttons)
+        return protocol.proto_control(self.config, sequence, axes=axes, buttons=buttons)
+
+    def send_control(self, direction, speed=1.0, buttons=None):
+        self._send(self._control_message(direction, speed, buttons))
+
+    def press_button(self, name, hold=0.08):
+        if name not in protocol.BUTTON_NAMES:
+            raise ValueError("unknown button: {}".format(name))
+        sequence = self.transport.next_sequence()
+        if self.config.transport == "json":
+            self._send(protocol.json_button(sequence, name, True))
+            time.sleep(hold)
+            self._send(protocol.json_button(sequence + 1, name, False))
+        else:
+            self._send(protocol.proto_button(self.config, sequence, name, True))
+            time.sleep(hold)
+            self._send(protocol.proto_button(self.config, sequence + 1, name, False))
+
+    # -- lease ---------------------------------------------------------
+    def acquire(self, timeout=None):
+        if self.leased:
+            return True
+        self._send(protocol.json_lease("acquire"))
+        message = self.recv_until(lambda msg: msg.get("type") == "lease", timeout=timeout)
+        status = str(message.get("status", "")).lower()
+        if message.get("code") == "CONTROL_STOPPED" or status == "stopped":
+            self.stop_latched = True
+            raise StoppedError("CONTROL_STOPPED: run 'estop-clear' before acquiring control")
+        if status not in ("acquired", "heartbeat", "released"):
+            raise TransportError("unexpected lease response: {}".format(message))
+        self.leased = True
+        self.stop_latched = False
+        if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
+            self._stop_heartbeat.clear()
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop, name="roboparty-heartbeat", daemon=True)
+            self._heartbeat_thread.start()
+        return True
+
+    def release(self, wait=True):
+        self.stop_jog()
+        if not self.leased:
+            return True
+        self._stop_heartbeat.set()
+        self._send(protocol.json_lease("release"))
+        if wait:
+            try:
+                self.recv_until(lambda msg: msg.get("type") == "lease", timeout=2.0)
+            except (TimeoutError, TransportError):
+                pass
+        self.leased = False
+        return True
+
+    def _heartbeat_loop(self):
+        while not self._stop_heartbeat.is_set() and not self._closed:
+            self._stop_heartbeat.wait(HEARTBEAT_INTERVAL)
+            if self._stop_heartbeat.is_set() or not self.leased or self._closed:
+                continue
+            try:
+                self._send(protocol.json_heartbeat())
+            except Exception as exc:
+                self.last_error = "heartbeat failed: {}".format(exc)
+                break
+
+    # -- movement ------------------------------------------------------
+    def start_jog(self, direction, speed=1.0):
+        if direction not in protocol.DIRECTIONS:
+            raise ValueError("unknown direction: {}".format(direction))
+        with self._lock:
+            self._jog_direction = direction
+            self._jog_speed = speed
+            self._jog_stop.clear()
+            if self._jog_thread is None or not self._jog_thread.is_alive():
+                self._jog_thread = threading.Thread(target=self._jog_loop, name="roboparty-jog", daemon=True)
+                self._jog_thread.start()
+
+    def stop_jog(self):
+        with self._lock:
+            self._jog_direction = None
+            self._jog_stop.set()
+
+    def _jog_loop(self):
+        while not self._jog_stop.is_set() and not self._closed:
+            with self._lock:
+                direction, speed = self._jog_direction, self._jog_speed
+            if direction:
+                try:
+                    self.send_control(direction, speed)
+                except Exception as exc:
+                    self.last_error = "control failed: {}".format(exc)
+                    break
+            self._jog_stop.wait(INPUT_INTERVAL)
+        try:
+            self.send_control("stop")
+        except Exception:
+            pass
+
+    def move(self, direction, duration, speed=1.0):
+        if duration <= 0:
+            raise ValueError("duration must be positive")
+        if not self.leased:
+            self.acquire()
+        self.start_jog(direction, speed)
+        try:
+            time.sleep(duration)
+        finally:
+            self.stop_jog()
+            if self._jog_thread and self._jog_thread.is_alive():
+                self._jog_thread.join(timeout=0.5)
+
+    # -- safety and policy --------------------------------------------
+    def stop(self, clear=False):
+        request_id = secrets.token_hex(8)
+        if self.config.transport == "json":
+            message = protocol.json_stop("clear" if clear else "request", request_id)
+        else:
+            message = protocol.proto_stop(self.config, self.transport.next_sequence(),
+                                          "clear" if clear else "request", request_id)
+        self._send(message)
+        response = self.recv_until(
+            lambda msg: msg.get("type") in ("stop", "stop_ack")
+            and msg.get("request_id", request_id) == request_id,
+            timeout=2.0,
+        )
+        self.stop_latched = not clear and str(response.get("status", "")) in ("stopped", "failed")
+        if clear:
+            self.stop_latched = False
+        if self.stop_latched:
+            self.leased = False
+            self._stop_heartbeat.set()
+        if str(response.get("status")) == "failed":
+            raise server_error("STOP_FAILED", response.get("reason", "stop failed"))
+        return response
+
+    def clear_stop(self):
+        return self.stop(clear=True)
+
+    def policy(self, name, action):
+        if self.config.transport != "proto":
+            raise ProtoDependencyError("policy commands require --transport proto (binary /ws)")
+        self._send(protocol.proto_policy(self.config, self.transport.next_sequence(), name, action))
+        return self.recv_until(lambda msg: msg.get("type") == "policy_response", timeout=2.0)
+
+    def reset(self):
+        if self.config.transport != "proto":
+            raise ProtoDependencyError("reset requires --transport proto and admin scope")
+        self._send(protocol.proto_reset(self.config, self.transport.next_sequence()))
+        return self.recv_until(lambda msg: msg.get("type") == "reset_response", timeout=2.0)
+
+    # -- command dispatch ----------------------------------------------
+    def dispatch(self, text):
+        from .commands import dispatch_text
+        return dispatch_text(self, text)

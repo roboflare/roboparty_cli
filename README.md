@@ -1,2 +1,631 @@
+<div align="center">
+<a name="readme-top"></a>
+
 # roboparty_cli
-RoboParty CLI
+
+**A Python control plane for RoboParty ROBOTO ORIGIN robots.**
+
+[English](./README.md) · [简体中文](./README_cn.md) · [Docs](./README_cn.md)
+
+[![][release-shield]][release-link] [![][language-shield]][language-link] [![][license-shield]][license-link] [![][lastcommit-shield]][lastcommit-link]
+<br/>
+</div>
+
+<details>
+<summary><kbd>Table of contents</kbd></summary>
+
+#### TOC
+
+**Get started**
+
+- [✨ Features](#-features)
+- [🏗️ Architecture](#-architecture)
+- [🧩 Modules](#-modules)
+- [🚀 Quick start](#-quick-start)
+
+**CLI & deploy**
+
+- [🧰 Command line](#-command-line)
+- [🎮 Interactive mode](#-interactive-mode)
+- [🛳 Deployment](#-deployment)
+- [🔨 Development](#-development)
+
+**Architecture & SDK**
+
+- [🐋 Session runtime](#-session-runtime)
+- [🌐 WebSocket transport](#-websocket-transport)
+- [🧠 Telemetry buffer & history](#-telemetry-buffer--history)
+- [♻️ Ownership recovery](#-ownership-recovery)
+- [🔌 roboparty.v1 compatibility](#-robopartyv1-compatibility)
+- [🤝 Board SDK bridge](#-board-sdk-bridge)
+
+**SDK**
+
+- [📦 Client examples](#-client-examples)
+
+**Trust & governance**
+
+- [🔏 Trust store security](#-trust-store-security)
+- [🛡️ Governed execution](#-governed-execution)
+- [📚 Documentation](#-documentation)
+- [📝 License](#-license)
+- [🤝 Engineering conventions](#-engineering-conventions)
+
+</details>
+
+## ✨ Features
+
+`roboparty` gives every operator the same control shape — authenticate, acquire a lease, send framed input, read telemetry, then release — while the transport layer decides whether frames are JSON or protobuf:
+
+- 🧩 **Dual transport** — `/ws-json` uses text JSON frames compatible with `json_gateway.py`; `/ws` uses `roboparty.v1` `Envelope` frames with subprotocol `roboparty.v2.proto`.
+- 🔏 **Fail-closed security** — Bearer token in headers only, mandatory TLS SPKI pin for remote hosts, hostname verification always on, no trust-all fallback.
+- 🎮 **Shared session** — one-shot commands and the TUI share `Session`: lease ownership, background heartbeat (`1s`), input refresh (`20Hz`) and a telemetry buffer.
+- 🛑 **Explicit stop semantics** — `estop` latches a software stop; `estop-clear` clears it and reacquires control. `reset` is admin-only and is *not* an emergency stop.
+- 📦 **Board SDK wrappers** — `board motors|imu|motion|set-zero` call upstream `roboparty_example` scripts under `/opt/roboparty/sample`; hardware drivers are never reimplemented.
+- 🧪 **Protocol tests** — unit tests cover JSON/proto builders, lease/heartbeat/release ordering, error codes, CLI dispatch and TUI key handling.
+
+> **Compatibility boundary:** legacy `AT+*` text commands and UDP control are disabled in rp_server v2. This CLI never emits them.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🏗️ Architecture
+
+A thin client over the authoritative `roboparty.v1` contract: `cli.py` parses commands, `commands.py` owns behavior, `session.py` owns ownership/lifecycle, and `transport.py` + `protocol.py` own framing.
+
+### Tech stack
+
+![roboparty_cli architecture](./arch.png)
+
+The diagram shows the client layers: console, command surface, session ownership, transport/protocol framing, and auth/config; `roboparty_rp_server` is the only control endpoint.
+
+### Data flow
+
+A command flows through pin verification, WSS connection, lease acquisition, framed control and telemetry; `Session` is the single source of truth for ownership and freshness.
+
+![roboparty_cli data flow](./dataflow.png)
+
+The flow is fail-closed: identity pin verification precedes WSS connection, and every control frame requires an active lease plus fresh input. Heartbeat and input refresh keep ownership alive; `estop` or `lease.release` terminates it.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🧩 Modules
+
+| Module | What it is |
+|---|---|
+| **`cli.py`** | Console entry point; no arguments means interactive TUI, any subcommand means one-shot execution. |
+| **`commands.py`** | Shared command table and handlers for query, telemetry, movement, safety and board wrappers. |
+| **`session.py`** | Persistent connection, lease state machine, heartbeat, jog loop and telemetry buffer. |
+| **`transport.py`** | Synchronous WebSocket client with a header keyword shim for `websockets` 10.x / 11+. |
+| **`protocol.py`** | JSON packet builders, protobuf `Envelope` builders, decoding and error mapping. |
+| **`auth.py`** | `GET /identity` pin verification, SSL context construction and Bearer header assembly. |
+| **`config.py`** | CLI/environment precedence, loopback detection and WebSocket URL construction. |
+| **`errors.py`** | Exit-code-bearing error types and `CONTROL_BUSY` / `CONTROL_STOPPED` mapping. |
+| **`tui.py`** | curses UI: status bar, command log, telemetry panel, line editor and jog hotkeys. |
+
+> **Ownership boundary:** lease TTL is `3000ms` and input freshness is `500ms`. Heartbeat alone does not keep stale joystick input alive.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🚀 Quick start
+
+```bash
+# 1. install (add protobuf mode when you need policy/reset)
+python3 -m pip install -e .
+python3 -m pip install -e '.[proto]'
+
+# 2. configure the control plane
+export RP_SERVICE_TOKEN='<32+ char service token or paired App JWT>'
+export ROBOPARTY_TLS_PIN='<tlsSpkiSha256 from rp-server-pair>'
+export ROBOPARTY_HOST='127.0.0.1'
+
+# 3. verify identity and health
+roboparty health
+roboparty identity
+
+# 4. acquire, move, release
+roboparty lease acquire
+roboparty move forward --duration 1 --speed 0.6
+roboparty lease release
+
+# 5. enter the interactive TUI
+roboparty
+```
+
+> For a remote robot, omitting `--tls-pin` is a hard failure. Self-signed certificates additionally require `--ca-cert /path/to/tls.crt`.
+>
+> Plain `ws://` is only permitted with `--insecure-local` on a loopback host. Tokens are never placed in URLs.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🧰 Command line
+
+The `roboparty` binary is both a one-shot controller and the interactive shell. Global options must precede the subcommand.
+
+```bash
+# Query / telemetry
+roboparty health
+roboparty identity
+roboparty status
+roboparty sysinfo
+roboparty telemetry --duration 3 --types imu,battery,motors
+
+# Ownership / movement
+roboparty lease acquire
+roboparty lease release
+roboparty lease status
+roboparty move forward --duration 1 --speed 0.6
+roboparty move back --duration 0.5
+roboparty move left --duration 0.5
+roboparty move right --duration 0.5
+roboparty move stop
+roboparty button x
+roboparty enable  # X (enable) → A (reset) → B (inference)
+
+# Safety / protobuf-only
+roboparty estop
+roboparty estop-clear
+roboparty --transport proto policy start --name walk
+roboparty --transport proto policy stop --name walk
+roboparty --transport proto reset
+
+# Board SDK wrappers
+roboparty board motors
+roboparty board imu
+roboparty board motion --motion_file walk.npz --config_file robot.yaml --speed 0.5
+roboparty board set-zero
+```
+
+> `policy` and `reset` are exposed only on binary `/ws`; they require `--transport proto`. `reset` additionally requires `admin` scope and clears motor errors — it is not an emergency stop.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🎮 Interactive mode
+
+Run `roboparty` with no arguments to enter the curses TUI. It keeps one WebSocket and lease alive, refreshes input while moving, and releases the lease on exit.
+
+![roboparty interactive mode demo](./interactive.gif)
+
+The demo shows pin verification, lease acquisition, `help` / Tab completion, live telemetry, `F1` jog mode with `W` held, `estop` / `estop-clear`, and a clean `exit` that releases control.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🛳 Deployment
+
+The CLI is a client of `roboparty_rp_server`; the service must already run on the robot (default `0.0.0.0:9000`). Configuration is supplied through environment variables and global flags.
+
+### 1. Configure
+
+Copy the values you need into your shell or service environment:
+
+```bash
+export RP_SERVICE_TOKEN='<token>'
+export ROBOPARTY_TLS_PIN='<spki-sha256>'
+```
+
+| Variable | Default | Description |
+|---|---|---|
+| `ROBOPARTY_HOST` | `127.0.0.1` | rp_server address. |
+| `ROBOPARTY_PORT` | `9000` | rp_server port. |
+| `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` | *(empty)* | Bearer token; CLI `--token` wins. |
+| `ROBOPARTY_TLS_PIN` | *(empty)* | Expected `tlsSpkiSha256`; **required** for non-loopback. |
+| `ROBOPARTY_CA_CERT` | *(empty)* | PEM trust anchor for a self-signed certificate. |
+| `ROBOPARTY_TRANSPORT` | `json` | `json` or `proto`. |
+| `ROBOPARTY_DEVICE_ID` | `roboparty-cli` | Header `device_id` for protobuf frames. |
+| `ROBOPARTY_SAMPLE_DIR` | `/opt/roboparty/sample` | Directory containing upstream example scripts. |
+| `ROBOPARTY_INSECURE_LOCAL` | `0` | Enables `ws://`; rejected for non-loopback hosts. |
+
+> `.env` files are not read by this CLI; export variables in the invoking shell or service unit.
+
+### 2. Build
+
+**Method A — editable install:**
+
+```bash
+python3 -m pip install -e '.[proto]'
+```
+
+**Method B — Debian package:**
+
+```bash
+sudo apt-get install -y debhelper dpkg-dev
+dpkg-buildpackage -us -uc -b
+sudo dpkg -i ../roboparty-cli_*.deb
+```
+
+> The Debian package is `Architecture: all` and installs the launcher at `/usr/bin/roboparty`.
+
+### 3. Run
+
+```bash
+roboparty --version
+roboparty --help
+roboparty health
+roboparty identity
+TERM=xterm-256color roboparty  # help → lease acquire → move forward → exit
+```
+
+Smoke-test without hardware using the upstream mock server: `scripts/dev_run.sh --mock --port 9000`.
+
+### 4. Production deployment
+
+```bash
+export RP_SERVICE_TOKEN='<strong random service token, >= 32 chars>'
+export ROBOPARTY_TLS_PIN='<pin from rp-server-pair>'
+export ROBOPARTY_CA_CERT='/etc/rp-server/auth/tls.crt'
+export ROBOPARTY_TRANSPORT='proto'
+```
+
+- Use `read` scope for query commands and `control` for movement; `admin` is only needed for `reset`.
+- Rotate the service token through `RP_SERVICE_TOKEN`; pairing revocation invalidates App JWTs immediately.
+- Prefer `--transport proto` on the robot when `roboparty_proto` is installed; keep `/ws-json` for lightweight diagnostics.
+
+> A successful `estop` is a **software** stop only. Verify motor and physical E-stop state out of band before approaching the robot.
+
+### 5. Client state & identity
+
+`GET /identity` is fetched once per `Config` and cached. It returns `serial`, `model`, `machineId` and `spkiSha256` / `tlsSpkiSha256`. The CLI compares the expected pin before opening any WebSocket.
+
+```bash
+roboparty identity --json
+```
+
+> A pin mismatch aborts before any control frame is sent. Missing pin on a non-loopback host is also a hard failure.
+
+### 6. TLS trust & local debug
+
+#### Verifying the pin
+
+The SSL context uses `ssl.create_default_context()` with `check_hostname=True`; `--ca-cert` adds a self-signed trust anchor. There is no trust-all mode.
+
+#### Local loopback debug
+
+`--insecure-local` downgrades to `ws://` / `http://` only when `host` resolves to loopback. It is rejected for any remote address.
+
+### 7. Volumes
+
+| Path | Purpose |
+|---|---|
+| `/opt/roboparty/sample` | Upstream `roboparty_example` scripts invoked by `board`. |
+| `/etc/rp-server/auth/tls.crt` | Typical PEM trust anchor passed via `--ca-cert`. |
+| `~/.cache` *(none required)* | This CLI writes no token or telemetry cache to disk. |
+
+### 8. Intranet / air-gapped deployment
+
+- Copy the wheel (`dist/*.whl`) or the `.deb` into the robot; install with `pip install` or `dpkg -i`.
+- For protobuf mode, also stage `roboparty_proto-1.0.0-py3-none-any.whl` from the rp_server release.
+- Supply the TLS pin from the out-of-band pairing URI; do not rely on a public CA in an air-gapped network.
+- Use `ROBOPARTY_TRANSPORT=json` if the protobuf wheel cannot be delivered.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🔨 Development
+
+| Target | Effect |
+|---|---|
+| `python3 -m pytest -q` | Run protocol, CLI, session and TUI unit tests. |
+| `python3 -m pip install -e .` | Install the `roboparty` console entry point. |
+| `python3 -m build` | Build wheel and sdist into `dist/`. |
+| `dpkg-buildpackage -us -uc -b` | Build the Debian `all` package. |
+| `roboparty --help` | Print the full command surface. |
+
+### E2E tests
+
+| Command | Effect |
+|---|---|
+| `scripts/dev_run.sh --mock --port 9000` | Start the rp_server mock path for offline protocol checks. |
+| `roboparty health && roboparty identity` | Verify HTTP discovery and TLS pin resolution. |
+| `TERM=xterm-256color roboparty` | Manually exercise TUI history, jog, estop and lease release. |
+| `roboparty --transport proto policy start --name walk` | Verify protobuf-only commands when the wheel is installed. |
+
+> Report control failures with the command, server response and `roboparty identity` output. Never paste tokens.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🐋 Session runtime
+
+`Session` owns one WebSocket for the whole command or TUI lifetime. It starts a receiver thread, a heartbeat thread (`1s`) and, while jogging, a control thread (`20Hz`). All sends pass through one lock, so heartbeat and control frames cannot interleave mid-frame.
+
+| Thread | Interval | Responsibility |
+|---|---|---|
+| receiver | blocking `recv(0.5s)` | Decode JSON/Envelope frames, feed telemetry buffer and response queue. |
+| heartbeat | `1s` | Renew the 3000ms lease TTL. |
+| jog | `20Hz` | Send held-direction frames and a neutral frame on release. |
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🌐 WebSocket transport
+
+Two endpoints are supported; they are selected by `--transport`.
+
+| Endpoint | Frames | Commands | Notes |
+|---|---|---|---|
+| `/ws-json` | text JSON | `control`, `lease.*`, `stop`, `skill_action`, telemetry | Default; no protobuf dependency. |
+| `/ws` | binary `Envelope` | control, `Query`, `PolicyCommand`, `StopRequest`, `reset` | Requires `roboparty_proto` and subprotocol `roboparty.v2.proto`. |
+
+> The `websockets` 10.x `extra_headers` and 11+ `additional_headers` spellings are handled by a shim in `transport.py`.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🧠 Telemetry buffer & history
+
+`Session.telemetry_snapshot()` keeps the latest `imu`, `battery` and `motors` frames in a thread-safe dict. The TUI renders them in the right panel at `5–10Hz`; one-shot `telemetry` prints new frames until `--duration` elapses.
+
+The command editor keeps an in-memory history with `Up` / `Down` and `Tab` completion driven by `COMMAND_TREE` from `commands.py`. Nothing is persisted to disk.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## ♻️ Ownership recovery
+
+Loss of lease or a stop latch is never silently repaired:
+
+- `CONTROL_BUSY` → exit code `4`; another controller owns the robot.
+- `CONTROL_STOPPED` → exit code `5`; run `roboparty estop-clear`, then acquire again.
+- Disconnect → threads stop, neutral frame is sent, lease is released; reconnect does **not** resume control.
+
+> The TUI shows lease state and the last error in the status bar; it never steals a lease or auto-clears a latch.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🔌 roboparty.v1 compatibility
+
+Binary mode builds `Envelope` messages with `header.timestamp_ms`, `header.sequence` and `header.device_id`.
+
+| Body | CLI use |
+|---|---|
+| `control` / `button` | joystick and button frames. |
+| `lease_command` | alternate protobuf lease path. |
+| `query` | `conn` / `sysinfo` / `policy` / `errors`. |
+| `policy_command` | `policy start` / `stop`. |
+| `stop` | latched software stop and clear. |
+| `reset` | admin-only motor error clear. |
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🤝 Board SDK bridge
+
+`board` wraps the upstream example scripts rather than embedding hardware code.
+
+| Command | Script | Purpose |
+|---|---|---|
+| `board motors` | `motors_py_example.py` | CAN motor enumeration and MIT control demo. |
+| `board imu` | `imu_py_example.py` | HiPNUC serial/CAN IMU stream. |
+| `board motion` | `motion_player.py` | `.npz` playback at 200Hz. |
+| `board set-zero` | `set_zero.py` | Interactive zero-position calibration. |
+
+> Missing scripts or SDK packages produce an actionable error, never a silent downgrade.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 📦 Client examples
+
+This repository ships the Python client. Other language clients are maintained upstream and follow the same protocol contract.
+
+| Language | Install | Package / module |
+|---|---|---|
+| Python | `pip install -e '.[proto]'` | `roboparty_cli` |
+| Python (CLI) | `python3 -m pip install -e .` | `roboparty` console script |
+| Board SDK | `sudo dpkg -i roboparty-py-example_*.deb` | `/opt/roboparty/sample` |
+
+Every example follows the same flow:
+
+1. **one-shot** — `roboparty health` / `roboparty identity`
+2. **own the robot** — `roboparty lease acquire`
+3. **act and observe** — `move` / `button` / `telemetry`
+4. **release** — `lease release` or exit the TUI
+
+### Memory backends: cloud / local / both
+
+There is no persistent memory backend in this CLI.
+
+| Backend | Storage | Notes |
+|---|---|---|
+| `cloud` | n/a | The server owns policy/state; the CLI holds only a live lease. |
+| `local` | in-memory `Session.telemetry` | Lost on exit by design. |
+| `both` | n/a | Not applicable. |
+
+### Python
+
+```python
+from roboparty_cli.config import Config
+from roboparty_cli.session import Session
+
+config = Config(token="...", tls_pin="...", host="127.0.0.1")
+with Session(config).open(acquire=True) as session:
+    session.move("forward", duration=1.0, speed=0.6)
+```
+
+### Error handling & limits
+
+```python
+from roboparty_cli.errors import CliError, LeaseError, StoppedError
+
+try:
+    session.acquire()
+except LeaseError:
+    ...
+except StoppedError:
+    ...
+except CliError as exc:
+    print("exit code:", exc.exit_code)
+```
+
+### TypeScript
+
+Not shipped here; use the upstream RoboParty web example against `/ws-json`.
+
+### Rust (cloud client)
+
+Not shipped here; use the `roboparty.v1` proto contract directly.
+
+### Swift (cloud client)
+
+Not shipped here.
+
+### Kotlin (cloud client)
+
+See `roboparty_android` for the native client counterpart.
+
+#### Building the Android AAR
+
+Out of scope for `roboparty_cli`; build it in the Android workspace.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🔏 Trust store security
+
+- **Python client** — relies on the host `ca-certificates` plus an optional `--ca-cert` trust anchor; it bundles no trust store.
+- **TLS pin** — `tlsSpkiSha256` from pairing is authoritative; a mismatch aborts before control frames.
+- **Tokens** — headers only; never in URLs, logs or `README` examples.
+
+```bash
+roboparty identity --json | jq -r '.tlsSpkiSha256 // .spkiSha256'
+```
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🛡️ Governed execution
+
+Every control frame crosses one ownership boundary: `Session` must hold a lease and input must be fresh.
+
+| Variable / flag | Default | Meaning |
+|---|---|---|
+| `--transport` | `json` | `json` (`/ws-json`) or `proto` (`/ws`). |
+| `--insecure-local` | off | Allows plaintext only for loopback. |
+| `--tls-pin` | env / required | Fail-closed pin for remote hosts. |
+| `estop` | n/a | Latches software stop; clears only with `estop-clear`. |
+
+### `lease/safety enforcement`
+
+`CONTROL_BUSY`, `CONTROL_STOPPED`, auth failures and protobuf dependency errors map to distinct exit codes (`4`, `5`, `3`, `7`). The CLI never bypasses them.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 📚 Documentation
+
+| Document | Purpose |
+|---|---|
+| [`README.md`](./README.md) | This page, English. |
+| [`README_cn.md`](./README_cn.md) | Simplified Chinese mirror. |
+| [`pyproject.toml`](./pyproject.toml) | Packaging and optional protobuf extra. |
+| [`debian/`](./debian) | Debian package metadata. |
+| [`roboparty_rp_server`](https://gitee.com/bangeek/roboparty_rp_server) | Authoritative protocol and server contract. |
+| [`roboparty_example`](https://gitee.com/bangeek/roboparty_example) | Board-side SDK scripts. |
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 📝 License
+
+MIT. See [LICENSE](./LICENSE).
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+## 🤝 Engineering conventions
+
+- `src/roboparty_cli/` is the single source of truth for commands; do not fork command logic into the TUI.
+- Protocol fields must follow `roboparty.v1` and `json_gateway.py`; no compatibility shims for legacy `AT+*`.
+- Any new command needs a unit test in `tests/` and an entry in `COMMAND_TREE`.
+- Security defaults are fail-closed: no trust-all, no token in URL, no implicit lease takeover.
+
+<div align="right">
+
+[![][back-to-top]](#readme-top)
+
+</div>
+
+---
+
+<div align="center">
+
+Copyright © 2026 [roboflare][org]. <br/>
+This project is [MIT](./LICENSE) licensed.
+
+</div>
+
+<!-- LINK GROUP -->
+
+[org]: https://github.com/roboflare
+[release-shield]: https://img.shields.io/github/v/release/roboflare/roboparty_cli?style=flat-square&labelColor=black&color=555
+[release-link]: https://github.com/roboflare/roboparty_cli/releases
+[language-shield]: https://img.shields.io/badge/language-Python-555?style=flat-square&labelColor=black
+[language-link]: https://www.python.org/
+[license-shield]: https://img.shields.io/github/license/roboflare/roboparty_cli?style=flat-square&labelColor=black&color=555
+[license-link]: ./LICENSE
+[lastcommit-shield]: https://img.shields.io/github/last-commit/roboflare/roboparty_cli?style=flat-square&labelColor=black&color=555
+[lastcommit-link]: https://github.com/roboflare/roboparty_cli/commits/main
+[back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

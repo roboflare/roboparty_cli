@@ -1,0 +1,77 @@
+name: Release roboparty-cli
+
+on:
+  release:
+    types:
+      - published
+
+# One publish at a time: a newer release cancels an in-progress one so assets
+# can never be overwritten by an older release that finishes later.
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+# Least privilege by default; the publish job opts into write access.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check versions
+        run: |
+          INIT_VERSION=$(grep -oP '__version__\s*=\s*"\K[^"]+' src/roboparty_cli/__init__.py)
+          PYPROJECT_VERSION=$(grep -m1 -oP '^version\s*=\s*"\K[^"]+' pyproject.toml)
+          CHANGELOG_VERSION=$(head -1 debian/changelog | grep -oP '\((.*?)\)' | tr -d '()' | cut -d'-' -f1)
+          echo "init=$INIT_VERSION pyproject=$PYPROJECT_VERSION changelog=$CHANGELOG_VERSION"
+          [ "$INIT_VERSION" = "$PYPROJECT_VERSION" ] && [ "$INIT_VERSION" = "$CHANGELOG_VERSION" ] || {
+            echo "::error::Version mismatch"
+            exit 1
+          }
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+            [ "$TAG_VERSION" = "$INIT_VERSION" ] || {
+              echo "::error::Tag $TAG_VERSION does not match $INIT_VERSION"
+              exit 1
+            }
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential dpkg-dev debhelper
+
+      - name: Build Debian package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          cp ../*.deb .
+
+      - name: Build Python distribution
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: roboparty-cli
+          path: |
+            *.deb
+            dist/*
+
+      - name: Publish release
+        # PAT with release / package write scope; stored only as ROBOFLARE_TOKEN.
+        env:
+          GH_TOKEN: ${{ secrets.ROBOFLARE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh *.deb dist/*
+          gh release upload "$GITHUB_REF_NAME" *.deb dist/* --clobber \
+            --repo "$GITHUB_REPOSITORY"

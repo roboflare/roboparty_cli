@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roboparty-cli"
+version = "0.1.0"
+description = "Python CLI and curses TUI for controlling ROBOTO ORIGIN robots"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+authors = [{ name = "roboflare" }]
+dependencies = ["websockets>=10"]
+
+[project.optional-dependencies]
+proto = ["roboparty-proto>=1.0.0"]
+test = ["pytest>=7"]
+
+[project.scripts]
+roboparty = "roboparty_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

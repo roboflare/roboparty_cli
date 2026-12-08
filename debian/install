@@ -1,0 +1,2 @@
+src/roboparty_cli/*.py usr/lib/python3/dist-packages/roboparty_cli
+debian/roboparty usr/bin
