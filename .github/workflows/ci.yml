@@ -63,3 +63,14 @@ jobs:
         run: ruff check .
       - name: Shellcheck
         run: shellcheck scripts/*.sh
+
+  version:
+    name: version consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Same check as release.yml, so a branch that forgets the bump (or a tag
+      # that disagrees with the three files) fails here instead of at release.
+      - name: Check tag and version sources
+        run: bash scripts/bump_version.sh --check

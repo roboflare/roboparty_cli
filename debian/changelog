@@ -1,3 +1,16 @@
+roboparty-cli (0.3.0-1) unstable; urgency=medium
+
+  * Normalize the release version: __init__.py, pyproject.toml and this
+    changelog now all report 0.3.0, matching the v0.3.0 release tag.
+  * CI: drop Python 3.8 (setuptools>=77 cannot be installed there), require
+    Python >=3.9, target ruff at py39 and pin ruff to 0.17.6 with an
+    explicit rule set.
+  * TUI: repair command dispatch; protocol: fix lease handling and TLS
+    SPKI pinning.
+  * Add GitHub-to-Gitee release sync script and refresh the README docs.
+
+ -- roboflare <2321901849@qq.com>  Tue, 08 Dec 2026 16:23:12 +0800
+
 roboparty-cli (0.1.0-1) unstable; urgency=medium
 
   * Initial release with JSON/protobuf CLI and curses interactive mode.
