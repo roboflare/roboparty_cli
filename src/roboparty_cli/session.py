@@ -219,10 +219,11 @@ class Session:
         return True
 
     def _heartbeat_loop(self):
-        while not self._stop_heartbeat.is_set() and not self._closed:
+        while True:
             self._stop_heartbeat.wait(HEARTBEAT_INTERVAL)
-            if self._stop_heartbeat.is_set() or not self.leased or self._closed:
-                continue
+            heartbeat_over = self._stop_heartbeat.is_set() or not self.leased or self._closed
+            if heartbeat_over:
+                break
             try:
                 self._send(self._heartbeat_message())
             except Exception as exc:

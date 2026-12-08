@@ -48,12 +48,17 @@ BOARD_SCRIPTS = {
 }
 
 
+def print_stderr(message):
+    """Default error sink for commands."""
+    print(message, file=sys.stderr)
+
+
 @dataclass
 class CommandContext:
     config: Config
     session: Optional[Session] = None
     out: Callable[[str], None] = print
-    err: Callable[[str], None] = lambda message: print(message, file=sys.stderr)
+    err: Callable[[str], None] = print_stderr
 
     def emit(self, data, text=None):
         if self.config.json_output:
@@ -368,7 +373,7 @@ HANDLERS = {
 
 def dispatch_args(config, args, session=None, out=print, err=None):
     """Dispatch a parsed argument namespace using a shared or fresh session."""
-    ctx = CommandContext(config, session=session, out=out, err=err or (lambda m: print(m, file=sys.stderr)))
+    ctx = CommandContext(config, session=session, out=out, err=err or print_stderr)
     handler = HANDLERS.get(args.command)
     if handler is None:
         raise ValueError("unsupported command: {}".format(args.command))

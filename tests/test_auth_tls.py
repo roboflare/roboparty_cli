@@ -14,7 +14,6 @@ from roboparty_cli import auth
 from roboparty_cli.config import Config
 from roboparty_cli.errors import AuthError
 
-
 # -- DER helpers -------------------------------------------------------
 
 

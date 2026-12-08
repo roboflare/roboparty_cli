@@ -300,8 +300,13 @@ def test_lease_acquire_release_and_heartbeat_failure(monkeypatch):
     assert session.leased is True
     assert session.acquire() is True
 
+    heartbeat_thread = session._heartbeat_thread
+    assert heartbeat_thread is not None
     session.release(wait=True)
     assert session.leased is False
+    # The heartbeat thread only stops after waking up, so let it finish before
+    # the assertions keep probing the session.
+    wait_for(lambda: not heartbeat_thread.is_alive())
     assert session.release() is True
 
     session.acquire()

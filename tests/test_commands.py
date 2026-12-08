@@ -117,6 +117,16 @@ def test_command_context_emit_formats(monkeypatch):
     assert json.loads(captured[3]) == {"a": 1}
 
 
+def test_dispatch_args_reports_errors_to_stderr_by_default(monkeypatch, capsys):
+    def failing(ctx, args):
+        ctx.err("boom")
+        return 1
+
+    monkeypatch.setitem(commands.HANDLERS, "health", failing)
+    assert commands.dispatch_args(Config(), parse("health")) == 1
+    assert "boom" in capsys.readouterr().err
+
+
 def test_http_commands_and_errors(monkeypatch):
     monkeypatch.setattr(commands.auth, "build_ssl_context", lambda config: None)
     monkeypatch.setattr(commands.auth, "verify_identity", lambda *args: None)

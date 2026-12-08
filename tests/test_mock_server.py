@@ -1,5 +1,6 @@
 """The mock rp_server behind scripts/dev_run.sh and the e2e harness."""
 
+import inspect
 import json
 import urllib.error
 import urllib.request
@@ -83,11 +84,23 @@ def test_session_lease_stop_and_telemetry(machine):
     assert any(request["path"] == "/ws-json" for request in machine.ws_requests)
 
 
-def test_binary_frames_are_skipped(machine):
+def connect_without_proxy(url):
+    """Open a websocket that bypasses any proxy, also on websockets < 14.
+
+    `connect(..., proxy=None)` only exists from websockets 14 on; older
+    releases forward unknown keywords to socket.create_connection, which
+    raises TypeError there, so the fixture-cleared proxy env vars cover them.
+    """
     from websockets.sync.client import connect
 
+    if "proxy" in inspect.signature(connect).parameters:
+        return connect(url, proxy=None)
+    return connect(url)
+
+
+def test_binary_frames_are_skipped(machine):
     url = "ws://127.0.0.1:{}/ws".format(machine.port)
-    with connect(url, proxy=None) as websocket:
+    with connect_without_proxy(url) as websocket:
         websocket.send(b"\x00\x01")
         websocket.send(json.dumps({"type": "lease.acquire"}))
         assert json.loads(websocket.recv())["status"] == "acquired"

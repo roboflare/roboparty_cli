@@ -1,10 +1,14 @@
 import sys
 
 import pytest
-
 from conftest import (
-    Envelope, FieldDescriptor, Message, MessageDescriptor, envelope_for,
+    Envelope,
+    FieldDescriptor,
+    Message,
+    MessageDescriptor,
+    envelope_for,
 )
+
 from roboparty_cli import protocol
 from roboparty_cli.config import Config
 from roboparty_cli.errors import LeaseError, ProtoDependencyError, StoppedError, TransportError
