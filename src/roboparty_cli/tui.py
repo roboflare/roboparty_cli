@@ -17,6 +17,9 @@ JOG_KEYS = {
 }
 
 RECONNECT_INTERVAL = 5.0
+# The server revokes control 500ms after the last control frame; this is the
+# floor between the TUI's attempts to take it back while a key is held.
+LEASE_REACQUIRE_INTERVAL = 1.0
 
 
 def _key_name(key):
@@ -106,6 +109,7 @@ class TuiApp:
         self.last_key = None
         self.last_key_time = 0.0
         self.last_reconnect = 0.0
+        self.last_lease_retry = 0.0
         self.screen = None
         if initial_error:
             self.log.append("lease: {} (run 'lease acquire' to retry)".format(initial_error))
@@ -213,7 +217,12 @@ class TuiApp:
         screen = self.screen
         height, width = screen.getmaxyx()
         screen.erase()
-        lease = "acquired" if self.session.leased else "released"
+        if self.session.leased:
+            lease = "acquired"
+        else:
+            # "lost" tells the operator the server revoked control, which is not
+            # the same as never having asked for it.
+            lease = "lost" if self.session.lease_requested else "released"
         pin = self.config.tls_pin or "-"
         status = ("roboparty {} | {} | {} | lease={} | pin={} | mode={}".format(
             self.config.host, self.config.transport, self.config.port,
@@ -275,9 +284,14 @@ class TuiApp:
 
     # -- main loop -----------------------------------------------------
     def _recover(self):
-        """Reconnect after the server dropped the session (e.g. an expired JWT)."""
-        if not self.session.disconnected:
+        """Repair a dropped session or a revoked lease."""
+        if self.session.disconnected:
+            self._reconnect()
             return
+        self._recover_lease()
+
+    def _reconnect(self):
+        """Reconnect after the server dropped the session (e.g. an expired JWT)."""
         now = time.monotonic()
         if now - self.last_reconnect < RECONNECT_INTERVAL:
             return
@@ -290,6 +304,25 @@ class TuiApp:
             return
         suffix = " and re-acquired the lease" if was_leased else ""
         self.append_log("reconnected{}".format(suffix))
+
+    def _recover_lease(self):
+        """Take control back when the server revoked it during a held movement.
+
+        rp_server answers control frames with LEASE_REQUIRED once ``input_timeout_s``
+        (500ms) passes without input, even though the socket is still up. Only the
+        operator's input asks for control again, so an idle TUI never steals it.
+        """
+        session = self.session
+        if session.leased or not session.lease_requested or not self.jog_direction:
+            return
+        now = time.monotonic()
+        if now - self.last_lease_retry < LEASE_REACQUIRE_INTERVAL:
+            return
+        self.last_lease_retry = now
+        try:
+            session.acquire()
+        except CliError as exc:
+            self.append_log("lease: {}".format(exc))
 
     def run(self, screen):
         self.screen = screen

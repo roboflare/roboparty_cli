@@ -242,6 +242,7 @@ roboparty --host 192.168.1.20 pair --forget
 - `POST /pair/code` 返回的 `expiresAt` 是浮点**秒**（`time.time() + ttl`）。CLI 同时接受秒与毫秒，并按收到的原始数值校验签名。
 - token 优先级不变：`--token` > `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` > 配对应用密钥。需要凭据的命令会自动登录，并在本进程余下时间内复用该 JWT。
 - JWT 900s 过期。服务端断开会话时，TUI 会自动重新登录并重连，并在仍可获取时重新取回租约；一次性命令则在下一次运行时重新登录。长时间无人值守的控制仍可使用服务 token。
+- 配对只签发 `read`+`control` 应用密钥，从不带 `admin`（`/pair/register` 不接受 scopes），因此已配对机器人上的 `reset` 需要 admin 服务 token（`--token` / `RP_SERVICE_TOKEN`）。缺权限时服务端返回 `FORBIDDEN`，CLI 映射为退出码 `3`。
 - 配对码一次性、允许 3 次尝试，`/pair/register` 本身按设计不鉴权。CLI 不重试，也从不打印配对码、私钥或 JWT。
 
 <div align="right">
@@ -252,7 +253,7 @@ roboparty --host 192.168.1.20 pair --forget
 
 ## 🎮 交互模式
 
-无参数运行 `roboparty` 进入 curses TUI。它保持一条 WebSocket 与租约，移动时刷新输入，退出时释放租约。
+无参数运行 `roboparty` 进入 curses TUI。它保持一条 WebSocket，移动时刷新输入，退出时释放租约。服务端在最后一个控制帧之后 500ms 收回控制权，因此按暂停后继续按住移动键会重新取回租约，而不是被 `LEASE_REQUIRED` 一直拒绝。
 
 ![roboparty interactive mode demo](./interactive.gif)
 
@@ -338,6 +339,8 @@ roboparty --insecure-local --token dev --transport proto lease acquire
 > mock 默认在连接时推送样例 `battery` / `imu` 帧，因此 telemetry 命令能看到输出；给 `dev_run.sh` 加 `--no-telemetry` 可关闭。
 >
 > mock 只在安装了 `roboparty_proto` 时解析二进制 `Envelope` 帧；租约与心跳在两种端点上仍是 JSON。绑定存在时 `policy` 与 `reset` 可在 mock 上跑通；若会话未持有租约，会以 `LEASE_REQUIRED` 拒绝（`policy stop` 例外）。
+>
+> mock 同样建模服务端的租约生命周期：输入帧必须来自租约持有者，最后一个输入帧之后 `500ms`（心跳不算）控制即过期，并主动推送 `lease/expired` 帧，因此无需硬件即可演练过期后的恢复路径。
 
 ### 4. 生产部署
 
@@ -348,7 +351,7 @@ export ROBOPARTY_CA_CERT='/etc/rp-server/auth/tls.crt'
 export ROBOPARTY_TRANSPORT='proto'
 ```
 
-- 查询命令使用 `read` scope，运动命令使用 `control`；只有 `reset` 需要 `admin`。
+- 查询命令使用 `read` scope，运动命令使用 `control`；只有 `reset` 需要 `admin`，而配对从不授予它，所以已配对的机器人执行 `reset` 仍需服务 token。
 - 通过 `RP_SERVICE_TOKEN` 轮换服务 token；配对撤销会立即使 App JWT 失效。
 - 机器人上若已安装 `roboparty_proto`，优先使用 `--transport proto`；轻量诊断保留 `/ws-json`。
 - 租约与心跳在**两条路径**上都是 JSON 文本帧；只有 `control`、`button`、`stop`、`policy_command`、`reset` 在 `/ws` 上使用二进制 `Envelope`。
@@ -480,8 +483,9 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 - `CONTROL_BUSY` → 退出码 `4`；其它控制器持有机器人。
 - `CONTROL_STOPPED` → 退出码 `5`；先执行 `roboparty estop-clear`，再重新获取。
 - 断连 → 线程停止；`Session.close()` 会**尝试**发送中立帧并释放租约，链路已断时打印告警。重连**不会**自动恢复控制。
+- 输入空闲（`input_timeout_s`，500ms）→ 服务端收回控制并推送 `lease/expired`；客户端清除租约状态，TUI 显示 `lease=lost`，继续按住移动键会自动重新取回租约。手动 `lease acquire` 也总是真的发出帧。
 
-> TUI 在状态栏显示租约状态与最近错误；不会抢占租约，也不会自动清除锁存。
+> TUI 在状态栏显示租约状态（`acquired` / `lost` / `released`）与最近错误；不会抢占其它控制器的租约，也不会自动清除锁存。
 
 <div align="right">
 
@@ -519,6 +523,8 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 | `board imu` | `imu_py_example.py` | HiPNUC 串口/CAN IMU 数据流。 |
 | `board motion` | `motion_player.py` | `.npz` 动作 200Hz 回放。 |
 | `board set-zero` | `set_zero.py` | 交互式零位标定。 |
+
+`board motors|imu|set-zero` 之后的参数会原样传给脚本，因此 `--rate 50` 这类上游参数无需 `--` 分隔符。
 
 > 脚本或 SDK 缺失时给出可操作错误，绝不静默降级。
 

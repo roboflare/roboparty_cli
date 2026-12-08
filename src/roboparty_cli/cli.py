@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 
-from .commands import build_parser, dispatch_args
+from .commands import build_parser, dispatch_args, parse_command
 from .config import Config
 from .errors import CliError
 
@@ -20,7 +20,7 @@ def main(argv=None):
     try:
         if not argv:
             return _run_tui(Config.from_args(parser.parse_args([])))
-        args = parser.parse_args(argv)
+        args = parse_command(parser, argv)
         config = Config.from_args(args)
         if not getattr(args, "command", None):
             return _run_tui(config)

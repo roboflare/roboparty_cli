@@ -242,6 +242,7 @@ roboparty --host 192.168.1.20 pair --forget
 - `expiresAt` from `POST /pair/code` is float **seconds** (`time.time() + ttl`). The CLI accepts seconds or milliseconds, and verifies the signature over the value exactly as received.
 - Token precedence is unchanged: `--token` > `RP_SERVICE_TOKEN` / `ROBOPARTY_TOKEN` > paired app key. Any command that needs credentials logs in automatically and reuses the JWT for the rest of the process.
 - The JWT expires after 900s. The TUI re-authenticates and reconnects when the server drops the session, re-acquiring the lease when it still can; a one-shot command simply logs in again on its next run. Long unattended control can still use a service token.
+- Pairing issues a `read`+`control` app key and never `admin` (`/pair/register` takes no scopes), so `reset` on a paired robot needs an admin service token (`--token` / `RP_SERVICE_TOKEN`). Without it the server answers `FORBIDDEN`, which the CLI maps to exit `3`.
 - Pairing codes are single-use and allow three attempts; `/pair/register` is unauthenticated by design. The CLI never retries, and never logs the code, the private key or the JWT.
 
 <div align="right">
@@ -252,7 +253,7 @@ roboparty --host 192.168.1.20 pair --forget
 
 ## 🎮 Interactive mode
 
-Run `roboparty` with no arguments to enter the curses TUI. It keeps one WebSocket and lease alive, refreshes input while moving, and releases the lease on exit.
+Run `roboparty` with no arguments to enter the curses TUI. It keeps one WebSocket alive, refreshes input while moving, and releases the lease on exit. Because the server revokes control 500ms after the last control frame, holding a movement key after a pause takes the lease back instead of being rejected with `LEASE_REQUIRED`.
 
 ![roboparty interactive mode demo](./interactive.gif)
 
@@ -338,6 +339,8 @@ roboparty --insecure-local --token dev --transport proto lease acquire
 > The mock pushes sample `battery` / `imu` frames on connect, so the telemetry command prints something; pass `--no-telemetry` to `dev_run.sh` for a silent server.
 >
 > The mock decodes binary `Envelope` frames only when `roboparty_proto` is installed; lease and heartbeat stay JSON on both endpoints. `policy` and `reset` run against it once the bindings are present, and are rejected with `LEASE_REQUIRED` unless the session holds the lease (`policy stop` is exempt).
+>
+> The mock also models the server's lease lifecycle: input frames must come from the lease holder, and control expires `500ms` after the last one (heartbeats do not count) with a pushed `lease/expired` frame, so expired-lease recovery can be exercised without hardware.
 
 ### 4. Production deployment
 
@@ -348,7 +351,7 @@ export ROBOPARTY_CA_CERT='/etc/rp-server/auth/tls.crt'
 export ROBOPARTY_TRANSPORT='proto'
 ```
 
-- Use `read` scope for query commands and `control` for movement; `admin` is only needed for `reset`.
+- Use `read` scope for query commands and `control` for movement; `admin` is only needed for `reset`, and pairing never grants it, so `reset` needs a service token even on a paired robot.
 - Rotate the service token through `RP_SERVICE_TOKEN`; pairing revocation invalidates App JWTs immediately.
 - Prefer `--transport proto` on the robot when `roboparty_proto` is installed; keep `/ws-json` for lightweight diagnostics.
 - Lease and heartbeat are JSON text frames on **both** endpoints; only `control`, `button`, `stop`, `policy_command` and `reset` use the binary `Envelope` on `/ws`.
@@ -480,8 +483,9 @@ Loss of lease or a stop latch is never silently repaired:
 - `CONTROL_BUSY` → exit code `4`; another controller owns the robot.
 - `CONTROL_STOPPED` → exit code `5`; run `roboparty estop-clear`, then acquire again.
 - Disconnect → threads stop; `Session.close()` *attempts* a neutral frame and a lease release, and prints a warning when the link is already gone. Reconnect does **not** resume control.
+- Idle input (`input_timeout_s`, 500ms) → the server revokes control and pushes `lease/expired`; the client drops its lease state, the TUI shows `lease=lost`, and a held movement key re-acquires the lease on its own. A manual `lease acquire` always sends a frame.
 
-> The TUI shows lease state and the last error in the status bar; it never steals a lease or auto-clears a latch.
+> The TUI shows lease state (`acquired` / `lost` / `released`) and the last error in the status bar; it never takes a lease another controller owns and never auto-clears a latch.
 
 <div align="right">
 
@@ -519,6 +523,8 @@ Binary mode builds `Envelope` messages with `header.timestamp_ms`, `header.seque
 | `board imu` | `imu_py_example.py` | HiPNUC serial/CAN IMU stream. |
 | `board motion` | `motion_player.py` | `.npz` playback at 200Hz. |
 | `board set-zero` | `set_zero.py` | Interactive zero-position calibration. |
+
+Arguments after `board motors|imu|set-zero` are handed to the script verbatim, so upstream flags such as `--rate 50` work without a `--` separator.
 
 > Missing scripts or SDK packages produce an actionable error, never a silent downgrade.
 

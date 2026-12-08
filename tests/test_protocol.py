@@ -1,17 +1,17 @@
 import sys
 
 import pytest
-from conftest import (
-    Envelope,
-    FieldDescriptor,
-    Message,
-    MessageDescriptor,
-    envelope_for,
-)
+from conftest import FieldDescriptor, Message, MessageDescriptor, envelope_for
 
 from roboparty_cli import protocol
 from roboparty_cli.config import Config
-from roboparty_cli.errors import LeaseError, ProtoDependencyError, StoppedError, TransportError
+from roboparty_cli.errors import (
+    AuthError,
+    LeaseError,
+    ProtoDependencyError,
+    StoppedError,
+    TransportError,
+)
 
 
 class FakeTransport:
@@ -102,8 +102,9 @@ def test_decode_message_handles_json_and_raw():
     assert protocol.decode_message({"type": "dict"}) == {"type": "dict"}
 
 
-def test_decode_message_falls_back_to_envelope(fake_pb2):
-    envelope = envelope_for("battery")
+def test_decode_message_falls_back_to_envelope(proto_bindings):
+    _, envelope_module = proto_bindings
+    envelope = envelope_for("battery", envelope_module)
     envelope.battery.voltage = 12.5
     decoded = protocol.decode_message(envelope.SerializeToString())
     assert decoded["type"] == "battery"
@@ -114,6 +115,8 @@ def test_error_from_message_maps_server_codes():
     assert isinstance(protocol.error_from_message({"type": "error", "code": "CONTROL_BUSY"}), LeaseError)
     assert isinstance(protocol.error_from_message({"type": "error", "code": "CONTROL_STOPPED"}), StoppedError)
     assert isinstance(protocol.error_from_message({"type": "error", "code": "LEASE_REQUIRED"}), LeaseError)
+    # Pairing grants read+control only, so `reset` fails with FORBIDDEN (exit 3).
+    assert isinstance(protocol.error_from_message({"type": "error", "code": "FORBIDDEN"}), AuthError)
     assert isinstance(protocol.error_from_message({"type": "lease", "status": "BUSY"}), LeaseError)
     assert isinstance(protocol.error_from_message({"type": "lease", "status": "CONTROL_STOPPED"}), StoppedError)
     assert isinstance(protocol.error_from_message({"type": "lease_response", "status": "stopped"}), StoppedError)
@@ -127,15 +130,17 @@ def test_error_from_message_maps_server_codes():
     assert protocol.error_from_message({"type": "stop", "status": "stopped"}) is None
 
 
-def test_send_message_routes_json_and_binary(fake_pb2):
+def test_send_message_routes_json_and_binary(proto_bindings):
+    _, envelope_module = proto_bindings
     transport = FakeTransport()
     protocol.send_message(transport, {"type": "heartbeat"})
     protocol.send_message(transport, b"abc")
-    envelope = envelope_for("error")
+    envelope = envelope_for("error", envelope_module)
+    envelope.error.message = "boom"
     protocol.send_message(transport, envelope)
     assert transport.json_messages == [{"type": "heartbeat"}]
     assert transport.binary_messages[0] == b"abc"
-    assert protocol.decode_envelope(transport.binary_messages[1])["code"] == ""
+    assert protocol.decode_envelope(transport.binary_messages[1])["message"] == "boom"
     with pytest.raises(TypeError):
         protocol.send_message(transport, object())
 
@@ -146,7 +151,8 @@ def test_proto_wheel_is_required_when_missing(monkeypatch):
         protocol._pb2()
 
 
-def test_proto_builders_cover_all_field_mappings(fake_pb2):
+def test_proto_builders_cover_all_field_mappings(proto_bindings):
+    commands, _ = proto_bindings
     config = Config(device_id="test-device")
     envelope = protocol.proto_control(
         config, 5,
@@ -157,31 +163,35 @@ def test_proto_builders_cover_all_field_mappings(fake_pb2):
     assert envelope.header.sequence == 5
     assert envelope.header.timestamp_ms > 0
     assert envelope.WhichOneof("body") == "control"
-    assert [item.axis for item in envelope.control.axes] == [3, 4]
-    assert envelope.control.buttons[0].state == 1
+    assert [item.axis for item in envelope.control.axes] == [
+        commands.Axis.AXIS_RX, commands.Axis.AXIS_RY]
+    assert envelope.control.buttons[0].state == commands.ButtonState.BUTTON_STATE_DOWN
     assert envelope.control.buttons[0].id == 5
 
-    assert protocol.proto_button(config, 6, "b", False).button.state == 0
+    assert protocol.proto_button(config, 6, "b", False).button.state == (
+        commands.ButtonState.BUTTON_STATE_UP)
     with pytest.raises(ValueError):
         protocol.proto_button(config, 6, "nope", True)
 
     assert protocol.proto_stop(config, 8, "request", "r8").stop.request_id == "r8"
     assert len(protocol.proto_stop(config, 9, "clear").stop.request_id) == 16
-    assert protocol.proto_policy(config, 10, "follow", "start").policy_command.action == 1
-    assert protocol.proto_policy(config, 11, "follow", "stop").policy_command.action == 2
+    started = protocol.proto_policy(config, 10, "follow", "start")
+    assert started.policy_command.action == commands.PolicyCommand.ACTION_START
+    stopped = protocol.proto_policy(config, 11, "follow", "stop")
+    assert stopped.policy_command.action == commands.PolicyCommand.ACTION_STOP
     assert protocol.proto_reset(config, 13, "admin-token").reset.token == "admin-token"
 
 
-def test_decode_envelope_covers_every_response_body(fake_pb2):
-    envelope = Envelope()
+def test_decode_envelope_covers_every_response_body(proto_bindings):
+    _, envelope_module = proto_bindings
+    envelope = envelope_module.Envelope()
     assert protocol.decode_envelope(envelope.SerializeToString()) == {"type": "empty"}
 
-    error = envelope_for("error")
-    error.error.code = "CONTROL_BUSY"
+    error = envelope_for("error", envelope_module)
     error.error.message = "busy"
-    assert protocol.decode_envelope(error.SerializeToString())["code"] == "CONTROL_BUSY"
+    assert protocol.decode_envelope(error.SerializeToString())["message"] == "busy"
 
-    lease = envelope_for("lease_response")
+    lease = envelope_for("lease_response", envelope_module)
     lease.lease_response.status = 1
     lease.lease_response.request_id = "req"
     lease.lease_response.ttl_ms = 1000
@@ -189,35 +199,35 @@ def test_decode_envelope_covers_every_response_body(fake_pb2):
     decoded = protocol.decode_envelope(lease.SerializeToString())
     assert decoded["status"] == "STATUS_ACQUIRED" and decoded["ttl_ms"] == 1000
 
-    stop = envelope_for("stop_ack")
+    stop = envelope_for("stop_ack", envelope_module)
     stop.stop_ack.status = "stopped"
     stop.stop_ack.request_id = "req"
     stop.stop_ack.state = 1
     stop.stop_ack.confirmed = True
     stop.stop_ack.reason = "operator"
     decoded = protocol.decode_envelope(stop.SerializeToString())
-    assert decoded["state"] == "STOPPED" and decoded["confirmed"] is True
+    assert decoded["state"].endswith("STOPPED") and decoded["confirmed"] is True
 
-    button = envelope_for("button_ack")
+    button = envelope_for("button_ack", envelope_module)
     button.button_ack.id = 3
-    button.button_ack.status = "ok"
+    button.button_ack.status = 1
     assert protocol.decode_envelope(button.SerializeToString())["id"] == 3
 
-    conn = envelope_for("conn")
+    conn = envelope_for("conn", envelope_module)
     conn.conn.connected = True
     conn.conn.hardware_ok = True
     conn.conn.protocol_version = 2
-    conn.conn.features = ["telemetry"]
+    conn.conn.features.append("telemetry")
     decoded = protocol.decode_envelope(conn.SerializeToString())
     assert decoded["features"] == ["telemetry"]
 
-    policy = envelope_for("policy_response")
+    policy = envelope_for("policy_response", envelope_module)
     policy.policy_response.name = "follow"
     policy.policy_response.state = 2
     policy.policy_response.message = "stopped"
-    assert protocol.decode_envelope(policy.SerializeToString())["state"] == "STOPPED"
+    assert protocol.decode_envelope(policy.SerializeToString())["state"].endswith("STOPPED")
 
-    battery = envelope_for("battery")
+    battery = envelope_for("battery", envelope_module)
     battery.battery.voltage = 12.0
     battery.battery.current = 1.0
     battery.battery.soc = 80
@@ -225,7 +235,7 @@ def test_decode_envelope_covers_every_response_body(fake_pb2):
     decoded = protocol.decode_envelope(battery.SerializeToString())
     assert decoded["soc"] == 80
 
-    imu = envelope_for("imu")
+    imu = envelope_for("imu", envelope_module)
     imu.imu.w, imu.imu.x, imu.imu.y, imu.imu.z = 1, 0, 0, 0
     imu.imu.gx, imu.imu.gy, imu.imu.gz = 0.1, 0.2, 0.3
     imu.imu.ax, imu.imu.ay, imu.imu.az = 0.4, 0.5, 0.6
@@ -235,7 +245,7 @@ def test_decode_envelope_covers_every_response_body(fake_pb2):
     assert decoded["ang_vel"] == [0.1, 0.2, 0.3]
     assert decoded["lin_acc"] == [0.4, 0.5, 0.6] and decoded["temp"] == 42
 
-    motors = envelope_for("motors")
+    motors = envelope_for("motors", envelope_module)
     motors.motors.motors.add(id=1, position=2, speed=3, temperature=4, error=0)
     decoded = protocol.decode_envelope(motors.SerializeToString())
     assert decoded["id"] == [1] and decoded["error"] == [0]
@@ -244,12 +254,13 @@ def test_decode_envelope_covers_every_response_body(fake_pb2):
     assert protocol.decode_envelope(control.SerializeToString())["type"] == "control"
 
 
-def test_enum_name_falls_back_for_missing_descriptor(fake_pb2):
-    message = Envelope().control
+def test_enum_name_falls_back_for_missing_descriptor(proto_bindings):
+    _, envelope_module = proto_bindings
+    message = envelope_module.Envelope().control
     assert protocol._enum_name(message, "missing") == ""
 
 
-def test_enum_name_falls_back_for_non_enum_field(fake_pb2):
+def test_enum_name_falls_back_for_non_enum_field():
     class Plain(Message):
         DESCRIPTOR = MessageDescriptor({"status": FieldDescriptor()})
 

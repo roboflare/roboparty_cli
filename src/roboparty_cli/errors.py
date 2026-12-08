@@ -51,6 +51,10 @@ SERVER_ERRORS = {
     "INVALID_TOKEN": AuthError,
     "UNAUTHORIZED": AuthError,
     "AUTH_FAILED": AuthError,
+    # Pairing grants read+control only, so an admin-only command such as
+    # `reset` fails with FORBIDDEN; that is an authorization failure, not a
+    # transport one.
+    "FORBIDDEN": AuthError,
 }
 
 

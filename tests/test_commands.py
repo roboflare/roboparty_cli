@@ -94,7 +94,7 @@ class FakeSession:
 
 
 def parse(*tokens):
-    return commands.build_parser().parse_args(tokens)
+    return commands.parse_command(commands.build_parser(), list(tokens))
 
 
 def dispatch(config, tokens, session=None, out=None):
@@ -354,6 +354,24 @@ def test_board_command_error_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(commands.subprocess, "run", failed)
     with pytest.raises(BoardSdkError, match="exited with code 3"):
         dispatch(Config(sample_dir=str(tmp_path)), ["board", "imu"])
+
+
+@pytest.mark.parametrize("tokens,expected", [
+    (["board", "imu"], []),
+    (["board", "imu", "--rate", "50"], ["--rate", "50"]),
+    (["board", "imu", "details", "--rate", "50"], ["details", "--rate", "50"]),
+    (["board", "imu", "--", "--rate", "50"], ["--rate", "50"]),
+    (["board", "set-zero", "--", "-v"], ["-v"]),
+])
+def test_board_passthrough_arguments_are_split_before_parsing(tokens, expected):
+    args = commands.parse_command(commands.build_parser(), tokens)
+    assert args.board_command == tokens[1]
+    assert args.extra == expected
+
+
+def test_parse_command_still_rejects_unknown_flags_of_other_commands():
+    with pytest.raises(SystemExit):
+        commands.parse_command(commands.build_parser(), ["health", "--rate", "50"])
 
 
 def test_dispatch_text_and_unsupported_commands(monkeypatch):

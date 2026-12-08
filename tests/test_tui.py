@@ -12,6 +12,7 @@ class FakeSession:
     def __init__(self, failure=None, acquire_error=None, reconnect_error=None):
         self.config = Config()
         self.leased = False
+        self.lease_requested = False
         self.stop_latched = False
         self.last_error = None
         self.telemetry = {}
@@ -33,6 +34,11 @@ class FakeSession:
         if self.acquire_error:
             raise self.acquire_error
         self.leased = True
+        self.lease_requested = True
+
+    def release(self):
+        self.leased = False
+        self.lease_requested = False
 
     def reconnect(self):
         self.reconnects += 1
@@ -285,6 +291,17 @@ def test_render_handles_panels_telemetry_and_small_screens(fake_screen, monkeypa
     empty = TuiApp(Config(), FakeSession())
     assert empty._telemetry_rows() == ["waiting for telemetry..."]
 
+    idle = TuiApp(Config(), FakeSession())
+    idle.screen = FakeScreen()
+    idle.render()
+    assert "lease=released" in idle.screen.lines[0][2]
+
+    lost = TuiApp(Config(), FakeSession())
+    lost.session.lease_requested = True
+    lost.screen = FakeScreen()
+    lost.render()
+    assert "lease=lost" in lost.screen.lines[0][2]
+
 
 def test_recover_reconnects_after_a_dropped_session(monkeypatch):
     session = FakeSession()
@@ -315,6 +332,41 @@ def test_recover_reconnects_after_a_dropped_session(monkeypatch):
     monkeypatch.setattr(tui_module.time, "monotonic", lambda: 300.0)
     failing_app._recover()
     assert any("reconnect failed" in line for line in failing_app.log)
+
+
+def test_recover_takes_the_lease_back_only_while_a_movement_is_held(monkeypatch):
+    """The server revokes control 500ms after the last control frame (N1)."""
+    session = FakeSession()
+    app = TuiApp(Config(), session)
+    # Never asked for control: nothing to take back.
+    app._recover()
+    assert session.leased is False
+
+    session.lease_requested = True
+    app.jog_direction = "forward"
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 10.0)
+    app._recover()
+    assert session.leased is True
+
+    # An idle TUI (no held direction) never re-acquires.
+    session.leased = False
+    session.lease_requested = True
+    app.jog_direction = None
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 20.0)
+    app._recover()
+    assert session.leased is False
+
+    # A held direction retries, throttled, and reports why it failed.
+    app.jog_direction = "forward"
+    app.last_lease_retry = 20.5
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 21.0)
+    app._recover()
+    assert session.leased is False, "attempts must be throttled"
+
+    session.acquire_error = UsageError("CONTROL_BUSY: another controller owns the robot")
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: 30.0)
+    app._recover()
+    assert any("lease: CONTROL_BUSY" in line for line in app.log)
 
 
 def test_main_loop_and_module_run(monkeypatch, fake_screen):

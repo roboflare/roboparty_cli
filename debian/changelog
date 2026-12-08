@@ -1,3 +1,38 @@
+roboparty-cli (0.6.1-1) unstable; urgency=medium
+
+  * The TUI keeps moving after the server revokes control. rp_server releases
+    the lease 500ms after the last control frame (`input_timeout_s`) and pushes
+    `lease/expired`; the client used to ignore that frame, keep `leased = True`
+    and short-circuit every later `lease acquire`, so the robot moved once per
+    TUI session. The receive loop now mirrors expiry/release frames, `acquire()`
+    always sends a frame and discards stale lease/released/heartbeat replies,
+    and a held movement key takes the lease back on its own. The status bar shows
+    `lease=lost` while control is revoked.
+  * `acquire()` no longer treats a stale `released` receipt as success, and an
+    `expired` answer raises `LEASE_EXPIRED` (exit 4) instead of an unexpected
+    transport response (exit 6).
+  * A fatal error in the receive thread (e.g. protobuf mode without the
+    `roboparty_proto` bindings) is handed to the waiting command, so both
+    `policy start` and `policy stop` exit with 7 instead of one clean exit and
+    one thread traceback plus a timeout.
+  * `FORBIDDEN` maps to the authorization exit code 3 instead of a transport
+    error, and the README documents that pairing grants `read`+`control` only,
+    so `reset` needs an admin service token.
+  * `board motors|imu|set-zero` forwards its trailing arguments verbatim again:
+    argparse's `REMAINDER` rejected a leading flag (`board imu --rate 50` failed
+    with "unrecognized arguments") and handed a `--` separator to the script.
+  * The bundled mock now models the lease lifecycle: input frames are only
+    accepted from the lease holder, ownership expires 500ms after the last one
+    (heartbeats do not renew it), the TTL is the server's 3000ms, and the
+    revocation is pushed as `lease/expired`. The "TUI moves once" class of bug
+    is now reproducible offline.
+  * The shared test fixtures use the authoritative `roboparty.v1` modules
+    whenever they are installed instead of shadowing them with a repository-local
+    wire format, and CI runs the whole suite (with the coverage gate) under the
+    real bindings, so `pytest --cov` reaches 100% either way.
+
+ -- lemonjia <angersax@sina.com>  Tue, 08 Dec 2026 20:32:25 +0800
+
 roboparty-cli (0.6.0-1) unstable; urgency=medium
 
   * Pairing works against a real robot again. `POST /pair/code` signs

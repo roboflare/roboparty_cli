@@ -29,8 +29,22 @@ CHALLENGE_CODE = "challenge-e2e"
 AUTH_TOKEN = "e2e-jwt"
 PAIR_TTL = 300
 
+# rp_server's config/server.yaml: control.lease_ttl_s = 3.0 and
+# control.input_timeout_s = 0.5. ControlLease._expire() releases ownership when
+# no control frame arrived within the input timeout and pushes a lease/expired
+# frame to that session; heartbeats do not renew freshness.
+LEASE_TTL_MS = 3000
+INPUT_TIMEOUT_MS = 500
+LEASE_TICK_S = 0.05
+
 # Bodies rp_server only dispatches for the lease holder (ControlLease.dispatch).
 GATED_BODIES = ("policy_command", "reset")
+# Input frames: accepted silently, but only from the lease holder, and they are
+# what keeps the lease fresh.
+CONTROL_BODIES = ("control", "button")
+LEASE_REQUIRED_FRAME = {
+    "type": "error", "code": "LEASE_REQUIRED", "message": "explicit lease.acquire required",
+}
 
 HTTP_BODIES = {
     "/health": {"status": "ok", "uptime_s": 12},
@@ -61,9 +75,15 @@ class MockRobot:
         self.pair_requests = []
         self.require_auth = False
         self.http_errors = {}
+        # Lease lifecycle knobs, matching config/server.yaml. Tests shorten them.
+        self.lease_ttl_ms = LEASE_TTL_MS
+        self.input_timeout_ms = INPUT_TIMEOUT_MS
         # Test knob: answer lease.acquire without granting the lease, so the
         # server's LEASE_REQUIRED path can be driven from a black-box test.
         self.reject_lease = False
+        # Test knob: reject admin-only commands the way rp_server rejects a
+        # paired app key (PairingManager.DEFAULT_SCOPES has no admin).
+        self.forbid_admin = False
 
     def identity(self):
         return {
@@ -79,7 +99,9 @@ def response_for(machine, message):
     """Reply shape for one JSON request frame, or None for fire-and-forget frames."""
     kind = message.get("type")
     if kind == "lease.acquire":
-        return {"type": "lease", "status": machine.lease_status, "ttl_ms": 5000}
+        return {"type": "lease", "status": machine.lease_status,
+                "ttl_ms": machine.lease_ttl_ms,
+                "input_timeout_ms": machine.input_timeout_ms}
     if kind == "lease.release":
         return {"type": "lease", "status": "released"}
     if kind == "heartbeat":
@@ -92,6 +114,26 @@ def response_for(machine, message):
             "reason": "operator",
         }
     return None
+
+
+def lease_expired(machine, session_state, now=None):
+    """Expire control the way ControlLease._expire does; return the notice frames.
+
+    Only the lease holder can lose control, and only for stale input: a heartbeat
+    is not a control frame, so an idle session is released after 500ms.
+    """
+    if not session_state["leased"]:
+        return []
+    now = time.monotonic() if now is None else now
+    if (now - session_state["last_input"]) * 1000 < machine.input_timeout_ms:
+        return []
+    session_state["leased"] = False
+    return [{
+        "type": "lease",
+        "status": "expired",
+        "ttl_ms": machine.lease_ttl_ms,
+        "input_timeout_ms": machine.input_timeout_ms,
+    }]
 
 
 def http_body_for(machine, path):
@@ -144,7 +186,7 @@ def decode_client_frame(raw):
         pass
     try:
         from roboparty.v1 import envelope_pb2
-    except ImportError:
+    except ImportError:  # pragma: no cover - only reachable without the bindings
         return None
     envelope = envelope_pb2.Envelope()
     try:
@@ -184,6 +226,8 @@ def handle_frame(machine, session_state, message):
         response = response_for(machine, message)
         session_state["leased"] = bool(
             response and response.get("status") == "acquired" and not machine.reject_lease)
+        if session_state["leased"]:
+            session_state["last_input"] = time.monotonic()
         return [response] if response is not None else []
     if kind == "lease.release":
         session_state["leased"] = False
@@ -192,15 +236,22 @@ def handle_frame(machine, session_state, message):
         # policy ACTION_STOP is short-circuited before the lease check.
         return [{"type": "policy_response", "name": message.get("name"),
                  "state": "STOPPED"}]
+    if kind in CONTROL_BODIES:
+        if not session_state["leased"]:
+            # ControlLease.dispatch() rejects input from a session without the lease.
+            return [dict(LEASE_REQUIRED_FRAME)]
+        # Accepted silently, and it is the input that keeps ownership alive.
+        session_state["last_input"] = time.monotonic()
+        return []
     if kind in GATED_BODIES and not session_state["leased"]:
-        # ControlLease.dispatch() rejects commands from a session without the
-        # lease; STOP is short-circuited before that check.
-        return [{"type": "error", "code": "LEASE_REQUIRED",
-                 "message": "explicit lease.acquire required"}]
+        # Commands other than STOP are only dispatched for the lease holder.
+        return [dict(LEASE_REQUIRED_FRAME)]
     if kind == "policy_command":
         return [{"type": "policy_response", "name": message.get("name"),
                  "state": "RUNNING"}]
     if kind == "reset":
+        if machine.forbid_admin:
+            return [{"type": "error", "code": "FORBIDDEN", "message": "admin scope required"}]
         return [{"type": "reset_response", "status": "ok"}]
     response = response_for(machine, message)
     return [response] if response is not None else []
@@ -412,7 +463,7 @@ def serve(host="127.0.0.1", port=0):
         authenticated = (
             bool(connection.request.headers.get("Authorization")) or not machine.require_auth)
         # Lease ownership is per connection, as it is on rp_server.
-        session_state = {"leased": False}
+        session_state = {"leased": False, "last_input": time.monotonic()}
         if machine.telemetry:
             send({
                 "type": "battery", "timestamp": 1, "sequence": 1,
@@ -422,7 +473,17 @@ def serve(host="127.0.0.1", port=0):
                 "type": "imu", "timestamp": 1, "sequence": 2,
                 "quat": [1, 0, 0, 0], "ang_vel": [0, 0, 0],
             })
-        for raw in connection:
+        while True:
+            # A lease that goes stale while the client is silent can only be
+            # announced from this side, so poll instead of blocking on recv().
+            for frame in lease_expired(machine, session_state):
+                send(frame)
+            try:
+                raw = connection.recv(timeout=LEASE_TICK_S)
+            except TimeoutError:
+                continue
+            except ConnectionClosed:
+                break
             message = decode_client_frame(raw)
             if message is None:
                 continue

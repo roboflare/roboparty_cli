@@ -9,13 +9,28 @@ import threading
 import time
 
 from . import auth, protocol
-from .errors import ProtoDependencyError, StoppedError, TransportError, server_error
+from .errors import (
+    CliError,
+    LeaseError,
+    ProtoDependencyError,
+    StoppedError,
+    TransportError,
+    server_error,
+)
 from .transport import Transport
 
 HEARTBEAT_INTERVAL = 1.0
 INPUT_INTERVAL = 0.05
+# Backoff between control frames that the server rejected because the lease is
+# gone; the jog loop keeps the direction so a held key resumes on its own.
+LEASE_RETRY_INTERVAL = 0.5
 TELEMETRY_TYPES = ("imu", "battery", "motors")
 LEASE_TYPES = ("lease", "lease_response")
+# rp_server revokes control 500ms after the last control frame and announces it
+# with one of these statuses. They describe a lease we no longer own, so they
+# can never answer a fresh acquire.
+LEASE_REVOKED_STATUSES = ("expired", "released")
+LEASE_STALE_STATUSES = ("expired", "released", "heartbeat")
 
 
 class Session:
@@ -28,8 +43,15 @@ class Session:
         self.messages = queue.Queue()
         self.telemetry = {}
         self.leased = False
+        # True while control is wanted, i.e. after a successful acquire and
+        # until an explicit release or a stop latch. The TUI uses it to tell a
+        # lease the server revoked from one the operator never asked for.
+        self.lease_requested = False
         self.stop_latched = False
         self.last_error = None
+        # A fatal error from the receive thread (e.g. missing proto bindings);
+        # waiting callers re-raise it instead of reporting a timeout.
+        self.receive_error = None
         self.identity = None
         self.output = print
         self._receive_thread = None
@@ -41,6 +63,7 @@ class Session:
         self._stop_heartbeat = threading.Event()
         self._closed = False
         self._lock = threading.RLock()
+        self._lease_lock = threading.RLock()
 
     # -- lifecycle -----------------------------------------------------
     def open(self, acquire=False):
@@ -60,6 +83,7 @@ class Session:
         if self._closed:
             return
         self._closed = True
+        self.lease_requested = False
         self._stop_heartbeat.set()
         self._jog_stop.set()
         if self.leased:
@@ -128,6 +152,7 @@ class Session:
             self.transport.connect()
             self.identity = self.config.identity
             self.last_error = None
+            self.receive_error = None
             self._receive_thread = threading.Thread(
                 target=self._receive_loop, name="roboparty-rx", daemon=True)
             self._receive_thread.start()
@@ -150,11 +175,16 @@ class Session:
                 message = self.transport.recv(timeout=0.5)
             except TimeoutError:
                 continue
-            except TransportError as exc:
+            except CliError as exc:
+                # Covers both a broken link and a decode failure such as a
+                # missing roboparty_proto: hand the real error to the caller
+                # instead of letting the thread die and the caller time out.
+                self.receive_error = exc
                 self.last_error = str(exc)
                 break
             if message is None:
                 continue
+            self._note_lease_frame(message)
             self.messages.put(message)
             if message.get("type") in TELEMETRY_TYPES:
                 with self._lock:
@@ -162,11 +192,28 @@ class Session:
             if message.get("type") == "error":
                 self.last_error = "{}: {}".format(message.get("code"), message.get("message"))
 
+    def _note_lease_frame(self, message):
+        """Mirror the ownership the server reports on every lease frame.
+
+        rp_server pushes ``status=expired`` the moment ``input_timeout_s`` runs
+        out; keeping ``leased`` at True would make every later control frame
+        silently fail and ``acquire()`` a no-op.
+        """
+        if message.get("type") not in LEASE_TYPES:
+            return
+        if protocol.normalise_status(message.get("status")) in LEASE_REVOKED_STATUSES:
+            self._mark_unleased()
+
+    def _mark_unleased(self):
+        with self._lock:
+            self.leased = False
+        self._stop_heartbeat.set()
+
     def recv(self, timeout=None):
         try:
             return self.messages.get(timeout=self.config.timeout if timeout is None else timeout)
         except queue.Empty:
-            raise TimeoutError("timed out waiting for a server response")
+            self._raise_timeout()
 
     def recv_until(self, predicate, timeout=None):
         """Wait for a matching message; keep unmatched messages queued."""
@@ -177,13 +224,13 @@ class Session:
             if remaining <= 0:
                 for message in skipped:
                     self.messages.put(message)
-                raise TimeoutError("timed out waiting for a server response")
+                self._raise_timeout()
             try:
                 message = self.messages.get(timeout=remaining)
             except queue.Empty:
                 for item in skipped:
                     self.messages.put(item)
-                raise TimeoutError("timed out waiting for a server response")
+                self._raise_timeout()
             skipped.append(message)
             error = protocol.error_from_message(message)
             if error:
@@ -192,6 +239,12 @@ class Session:
                 raise error
             if predicate(message):
                 return message
+
+    def _raise_timeout(self):
+        """Raise the receive thread's fatal error, or a plain timeout."""
+        if self.receive_error is not None:
+            raise self.receive_error
+        raise TimeoutError("timed out waiting for a server response")
 
     def telemetry_snapshot(self):
         with self._lock:
@@ -244,35 +297,87 @@ class Session:
         """Accept both the JSON `lease` frame and the protobuf `lease_response` body."""
         return message.get("type") in LEASE_TYPES
 
+    @staticmethod
+    def _is_stale_lease_frame(message):
+        """True for frames that report a lease or input we already lost.
+
+        ``released``/``expired`` are notices about the previous lease and
+        ``LEASE_REQUIRED`` is the answer to a control frame sent before this
+        acquire, so none of them can be mistaken for its reply.
+        """
+        if message.get("type") in LEASE_TYPES:
+            return protocol.normalise_status(message.get("status")) in LEASE_STALE_STATUSES
+        return message.get("type") == "error" and message.get("code") == "LEASE_REQUIRED"
+
+    def _discard_stale_lease_frames(self):
+        kept = []
+        while True:
+            try:
+                message = self.messages.get_nowait()
+            except queue.Empty:
+                break
+            if not self._is_stale_lease_frame(message):
+                kept.append(message)
+        for message in kept:
+            self.messages.put(message)
+
     def acquire(self, timeout=None):
-        if self.leased:
+        """Take control, and only trust an explicit ``acquired`` answer."""
+        with self._lease_lock:
+            deadline = time.monotonic() + (self.config.timeout if timeout is None else timeout)
+            self._discard_stale_lease_frames()
+            self._send(self._lease_message("acquire"))
+            expired = None
+            while True:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                try:
+                    message = self.recv_until(self._is_lease, timeout=remaining)
+                except StoppedError:
+                    # The lease frame itself reported CONTROL_STOPPED; latch it so
+                    # the status bar and `lease status` show the stop before the
+                    # error lands.
+                    self.stop_latched = True
+                    raise
+                except TimeoutError:
+                    self._raise_lease_timeout(expired)
+                status = protocol.normalise_status(message.get("status"))
+                if message.get("code") == "CONTROL_STOPPED" or status == "stopped":
+                    self.stop_latched = True
+                    raise StoppedError(
+                        "CONTROL_STOPPED: run 'roboparty estop-clear' before acquiring control")
+                if status in LEASE_REVOKED_STATUSES:
+                    self._mark_unleased()
+                    if status == "expired":
+                        expired = message
+                    continue
+                if status == "heartbeat":
+                    continue
+                if status != "acquired":
+                    raise TransportError("unexpected lease response: {}".format(message))
+                break
+            self.leased = True
+            self.lease_requested = True
+            self.stop_latched = False
+            if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
+                self._stop_heartbeat.clear()
+                self._heartbeat_thread = threading.Thread(
+                    target=self._heartbeat_loop, name="roboparty-heartbeat", daemon=True)
+                self._heartbeat_thread.start()
             return True
-        self._send(self._lease_message("acquire"))
-        try:
-            message = self.recv_until(self._is_lease, timeout=timeout)
-        except StoppedError:
-            # The lease frame itself reported CONTROL_STOPPED; latch it so the
-            # status bar and `lease status` show the stop before the error lands.
-            self.stop_latched = True
-            raise
-        status = protocol.normalise_status(message.get("status"))
-        if message.get("code") == "CONTROL_STOPPED" or status == "stopped":
-            self.stop_latched = True
-            raise StoppedError(
-                "CONTROL_STOPPED: run 'roboparty estop-clear' before acquiring control")
-        if status not in ("acquired", "heartbeat", "released"):
-            raise TransportError("unexpected lease response: {}".format(message))
-        self.leased = True
-        self.stop_latched = False
-        if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
-            self._stop_heartbeat.clear()
-            self._heartbeat_thread = threading.Thread(
-                target=self._heartbeat_loop, name="roboparty-heartbeat", daemon=True)
-            self._heartbeat_thread.start()
-        return True
+
+    @staticmethod
+    def _raise_lease_timeout(expired):
+        """Report a lease the server revoked instead of a bare timeout."""
+        if expired is None:
+            raise TimeoutError("timed out waiting for a server response")
+        raise LeaseError(
+            "LEASE_EXPIRED: the server released control after {}ms without a control "
+            "frame; run 'lease acquire' again".format(
+                expired.get("input_timeout_ms") or "500"))
 
     def release(self, wait=True):
         self.stop_jog()
+        self.lease_requested = False
         if not self.leased:
             return True
         self._stop_heartbeat.set()
@@ -280,7 +385,7 @@ class Session:
         if wait:
             try:
                 self.recv_until(self._is_lease, timeout=2.0)
-            except (TimeoutError, TransportError):
+            except (TimeoutError, CliError):
                 pass
         self.leased = False
         return True
@@ -320,7 +425,17 @@ class Session:
                 direction, speed = self._jog_direction, self._jog_speed
             if direction:
                 try:
+                    if not self.leased:
+                        # The server drops control 500ms after the last frame, so
+                        # a held key has to take the lease back before it moves.
+                        self.acquire()
                     self.send_control(direction, speed)
+                except CliError as exc:
+                    # Keep the direction: the next attempt re-acquires or fails
+                    # again, and the TUI keeps showing the reason.
+                    self.last_error = "control failed: {}".format(exc)
+                    self._jog_stop.wait(LEASE_RETRY_INTERVAL)
+                    continue
                 except Exception as exc:
                     self.last_error = "control failed: {}".format(exc)
                     break
@@ -361,7 +476,9 @@ class Session:
         if clear:
             self.stop_latched = False
         if self.stop_latched:
+            # A latched stop is never repaired silently, so stop wanting control.
             self.leased = False
+            self.lease_requested = False
             self._stop_heartbeat.set()
         if str(response.get("status")) == "failed":
             raise server_error("STOP_FAILED", response.get("reason", "stop failed"))

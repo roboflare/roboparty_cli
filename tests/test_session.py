@@ -37,9 +37,13 @@ class FakeTransport:
         self._record({"binary": message})
 
     def recv(self, timeout=None):
-        outcome = next(self.recv_outcomes, TimeoutError)
+        outcome = next(self.recv_outcomes, None)
         if isinstance(outcome, Exception):
             raise outcome
+        if outcome is None:
+            # Exhausted: behave like a silent link instead of killing the loop.
+            time.sleep(0.005)
+            raise TimeoutError()
         return outcome
 
     def close(self):
@@ -60,6 +64,13 @@ def make_session(monkeypatch, config=None):
     monkeypatch.setattr(session_module, "HEARTBEAT_INTERVAL", 0.01)
     monkeypatch.setattr(session_module, "INPUT_INTERVAL", 0.001)
     return session_module.Session(config or Config())
+
+
+def quiet_session(monkeypatch, config=None):
+    """A session whose receive loop keeps timing out instead of dying."""
+    session = make_session(monkeypatch, config)
+    session.transport.recv_outcomes = iter([])
+    return session
 
 
 def lease_responder(session, status="acquired", code=None):
@@ -208,7 +219,7 @@ def test_jog_thread_reuse_and_idle_loop(monkeypatch):
 
 
 def test_recv_until_deadline_requeues_skipped_messages(monkeypatch):
-    session = make_session(monkeypatch)
+    session = quiet_session(monkeypatch)
     session.open()
     skipped = {"type": "heartbeat"}
     session.messages.put(skipped)
@@ -222,7 +233,7 @@ def test_recv_until_deadline_requeues_skipped_messages(monkeypatch):
 
 
 def test_recv_and_recv_until_handle_timeouts_and_errors(monkeypatch):
-    session = make_session(monkeypatch, Config(timeout=0.01))
+    session = quiet_session(monkeypatch, Config(timeout=0.01))
     session.open()
     with pytest.raises(TimeoutError):
         session.recv()
@@ -383,7 +394,131 @@ def test_lease_rejects_stopped_and_unexpected_status(monkeypatch):
         other.acquire()
 
 
-def test_control_button_and_proto_paths(monkeypatch, fake_pb2):
+def test_receive_loop_marks_a_revoked_lease_unleased(monkeypatch):
+    """rp_server pushes lease/expired; the client must stop thinking it owns control."""
+    session = make_session(monkeypatch)
+    session.leased = True
+    session.transport.recv_outcomes = iter([
+        {"type": "lease", "status": "expired", "ttl_ms": 3000, "input_timeout_ms": 500},
+        {"type": "battery", "timestamp": 2},
+        TransportError("receiver closed"),
+    ])
+    session.open()
+    wait_for(lambda: not session.leased)
+    assert session.telemetry_snapshot()["battery"]["timestamp"] == 2
+    wait_for(lambda: session.last_error == "receiver closed")
+    session.close()
+
+
+def test_waiting_callers_get_the_receive_failure_instead_of_a_timeout(monkeypatch):
+    """A dead receive thread (e.g. missing proto bindings) must surface its error."""
+    session = make_session(monkeypatch)
+    session.open()
+    wait_for(lambda: session.disconnected)
+    with pytest.raises(TransportError, match="receiver closed"):
+        session.recv(timeout=0.01)
+    with pytest.raises(TransportError, match="receiver closed"):
+        session.recv_until(lambda message: True, timeout=0.01)
+    session.close()
+
+
+def test_receive_failure_keeps_the_proto_exit_code(monkeypatch):
+    """The receive thread runs user code, so its ProtoDependencyError keeps exit 7."""
+    session = make_session(monkeypatch, Config(transport="proto"))
+    session.transport.recv_outcomes = iter([ProtoDependencyError("needs the bindings")])
+    session.open()
+    wait_for(lambda: session.disconnected)
+    with pytest.raises(ProtoDependencyError) as failure:
+        session.acquire(timeout=0.05)
+    assert failure.value.exit_code == 7
+    session.close()
+
+
+def test_acquire_discards_frames_about_a_lease_it_already_lost(monkeypatch):
+    """A queued expiration or LEASE_REQUIRED cannot answer the next acquire (N3)."""
+    session = quiet_session(monkeypatch)
+    responder = json_lease_responder(session)
+    session.transport.on_send = responder
+    session.open()
+    assert session.acquire() is True
+
+    session.leased = False
+    session.messages.put({"type": "lease", "status": "expired", "input_timeout_ms": 500})
+    session.messages.put({"type": "error", "code": "LEASE_REQUIRED", "message": "no"})
+    session.messages.put({"type": "lease", "status": "released"})
+    session.messages.put({"type": "lease", "status": "heartbeat"})
+    session.messages.put({"type": "battery", "timestamp": 3})
+
+    assert session.acquire() is True
+    assert responder.seen.count("lease.acquire") == 2
+    session.close()
+
+
+def test_acquire_ignores_a_heartbeat_reply_queued_before_it(monkeypatch):
+    session = quiet_session(monkeypatch)
+
+    def on_send(message, transport):
+        if message.get("type") == "lease.acquire":
+            # A release notice and the 1s heartbeat reply can be ahead of the
+            # acquire answer; neither proves that we own control again.
+            session.messages.put({"type": "lease", "status": "released"})
+            session.messages.put({"type": "lease", "status": "heartbeat"})
+            session.messages.put({"type": "lease", "status": "acquired"})
+
+    session.transport.on_send = on_send
+    session.open()
+    assert session.acquire() is True
+    assert session.leased is True
+    session.close()
+
+
+def test_acquire_reports_a_revoked_lease_instead_of_a_transport_error(monkeypatch):
+    """An expired notice is a lease failure (exit 4), not an unexpected response."""
+    session = quiet_session(monkeypatch)
+
+    def on_send(message, transport):
+        if message.get("type") == "lease.acquire":
+            session.messages.put({
+                "type": "lease", "status": "expired", "ttl_ms": 3000, "input_timeout_ms": 250})
+
+    session.transport.on_send = on_send
+    session.open()
+    with pytest.raises(LeaseError, match="after 250ms") as failure:
+        session.acquire(timeout=0.05)
+    assert failure.value.exit_code == 4
+    assert session.leased is False
+    session.close()
+
+
+def test_lease_timeout_message_names_the_server_input_timeout():
+    with pytest.raises(TimeoutError):
+        session_module.Session._raise_lease_timeout(None)
+    with pytest.raises(LeaseError, match="after 250ms"):
+        session_module.Session._raise_lease_timeout({"input_timeout_ms": 250})
+    with pytest.raises(LeaseError, match="after 500ms"):
+        session_module.Session._raise_lease_timeout({})
+
+
+def test_jog_loop_takes_the_lease_back_before_it_moves(monkeypatch):
+    """Holding a key after the server revoked control must move again (N1)."""
+    session = make_session(monkeypatch)
+    session.transport.on_send = json_lease_responder(session)
+    session.open()
+    session.start_jog("forward")
+    wait_for(lambda: session.leased)
+    controls = [message for message in session.transport.sent if message.get("type") == "control"]
+    assert controls
+
+    # The lease is gone but the key is still held: the loop re-acquires first.
+    session.leased = False
+    session.transport.on_send = None
+    session.transport.send_error = TransportError("lease gone")
+    wait_for(lambda: session.last_error and "control failed" in session.last_error)
+    session.stop_jog()
+    session.close()
+
+
+def test_control_button_and_proto_paths(monkeypatch, proto_bindings):
     session = make_session(monkeypatch)
     session.open()
     session.send_control("forward", 0.5, buttons={"x": True})
@@ -520,7 +655,7 @@ def test_reconnect_refuses_a_closed_session_and_propagates_failures(monkeypatch)
         opened.reconnect()
 
 
-def test_stop_policy_reset_and_dispatch(monkeypatch, fake_pb2):
+def test_stop_policy_reset_and_dispatch(monkeypatch, proto_bindings):
     monkeypatch.setattr(session_module.secrets, "token_hex", lambda size: "fixed")
     session = make_session(monkeypatch)
     session.transport.on_send = lease_responder(session)

@@ -8,9 +8,89 @@ import time
 import pytest
 from conftest import fetch_pairing_uri, run_cli
 
-from roboparty_cli import pairing
+from roboparty_cli import __version__, pairing
 
 pytestmark = pytest.mark.e2e
+
+
+def test_version_flag_reports_the_package_version(robot):
+    result = run_cli(robot, "--version")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "roboparty {}".format(__version__)
+
+
+@pytest.mark.parametrize("board_command,script", [
+    ("imu", "imu_py_example.py"),
+    ("set-zero", "set_zero.py"),
+])
+def test_board_non_motion_scripts_forward_extra_arguments(robot, tmp_path,
+                                                          board_command, script):
+    path = tmp_path / script
+    path.write_text("import sys\nprint('ARGV:' + ' '.join(sys.argv[1:]))\n", encoding="utf-8")
+    result = run_cli(robot, "--sample-dir", str(tmp_path), "board", board_command,
+                     "--rate", "50", "--verbose")
+    assert result.returncode == 0, result.stderr
+    assert "ARGV:--rate 50 --verbose" in result.stdout
+
+
+def test_reset_over_json_transport_requires_the_proto_transport(robot):
+    result = run_cli(robot, "reset")
+    assert result.returncode == 7
+    assert "requires --transport proto" in result.stderr
+    assert not any(message.get("type") == "reset" for message in robot.messages)
+
+
+def test_lease_release_and_status_are_one_shot(robot):
+    released = run_cli(robot, "--json", "lease", "release")
+    assert released.returncode == 0, released.stderr
+    assert json.loads(released.stdout) == {"status": "released"}
+    # A standalone release owns nothing, so it must not talk to the server.
+    assert not any(message.get("type") == "lease.release" for message in robot.messages)
+
+    status = run_cli(robot, "--json", "lease", "status")
+    assert status.returncode == 0, status.stderr
+    document = json.loads(status.stdout)
+    assert document["status"] == "unknown"
+    assert "one-shot" in document["detail"]
+
+
+def test_telemetry_without_types_streams_every_reported_kind(robot):
+    robot.telemetry = True
+    result = run_cli(robot, "--json", "telemetry", "--duration", "0.2")
+    assert result.returncode == 0, result.stderr
+    kinds = {json.loads(line)["type"] for line in result.stdout.splitlines() if line.strip()}
+    assert kinds == {"battery", "imu"}
+
+
+def test_telemetry_ignores_unknown_types(robot):
+    robot.telemetry = True
+    result = run_cli(robot, "--json", "telemetry", "--duration", "0.2", "--types", "lidar")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ""
+
+
+def test_telemetry_warns_instead_of_failing_when_the_lease_is_lost(robot):
+    """rp_server answers `expired` instead of `acquired`: telemetry must degrade."""
+    robot.telemetry = True
+    robot.lease_status = "expired"
+    result = run_cli(robot, "--timeout", "0.5", "telemetry", "--duration", "0.2",
+                     "--types", "battery")
+    assert result.returncode == 0, result.stderr
+    assert "warning: LEASE_EXPIRED" in result.stderr
+    assert "telemetry may be unavailable" in result.stderr
+    assert '"type": "battery"' in result.stdout
+
+
+def test_pair_records_the_requested_device_name(robot, tmp_path):
+    robot.require_auth = True
+    pair_file = tmp_path / "paired.json"
+    issued = fetch_pairing_uri(robot)
+    paired = run_cli(robot, "pair", "--uri", issued["uri"], "--device-name", "rdk-x5",
+                     token=None, pair_file=pair_file)
+    assert paired.returncode == 0, paired.stderr
+    assert robot.pair_requests[-1]["deviceName"] == "rdk-x5"
+    entry = json.loads(pair_file.read_text(encoding="utf-8"))
+    assert entry["robots"]["127.0.0.1:{}".format(robot.port)]["deviceName"] == "rdk-x5"
 
 
 @pytest.mark.parametrize("command,path,fragment", [

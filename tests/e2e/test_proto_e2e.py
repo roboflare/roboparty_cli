@@ -49,6 +49,15 @@ def test_reset_acquires_the_lease_first(robot):
     assert "ok" in result.stdout
 
 
+def test_reset_without_admin_scope_exits_with_the_auth_code(robot):
+    """Pairing never grants admin, so FORBIDDEN must be exit 3, not a transport error."""
+    robot.forbid_admin = True
+    refused = run_cli(robot, "--transport", "proto", "reset")
+    assert refused.returncode == 3
+    assert "FORBIDDEN" in refused.stderr
+    assert "admin scope required" in refused.stderr
+
+
 def test_lease_required_maps_to_the_lease_exit_code(robot):
     """A server that refuses the lease must yield exit 4, not a transport error."""
     robot.reject_lease = True
@@ -59,3 +68,15 @@ def test_lease_required_maps_to_the_lease_exit_code(robot):
     # policy stop is short-circuited before the server's lease check.
     stopped = run_cli(robot, "--transport", "proto", "policy", "stop", "--name", "walk")
     assert stopped.returncode == 0, stopped.stderr
+
+
+def test_telemetry_decodes_text_frames_on_the_proto_socket(robot):
+    """rp_server pushes telemetry as JSON even on /ws, so the decoder must fall back."""
+    robot.telemetry = True
+    result = run_cli(robot, "--transport", "proto", "--json", "telemetry",
+                     "--duration", "0.2", "--types", "battery,imu")
+    assert result.returncode == 0, result.stderr
+    kinds = [json.loads(line)["type"] for line in result.stdout.splitlines() if line.strip()]
+    assert kinds and set(kinds) <= {"battery", "imu"}
+    assert frame_kinds(robot).count("lease.acquire") >= 1
+    assert any(request["path"] == "/ws" for request in robot.ws_requests)

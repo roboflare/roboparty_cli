@@ -51,6 +51,10 @@ BOARD_SCRIPTS = {
     "set-zero": "set_zero.py",
 }
 
+# Board commands that hand the rest of the command line to the upstream script;
+# `motion` has its own flags and does not pass anything through.
+BOARD_PASSTHROUGH = ("motors", "imu", "set-zero")
+
 
 def print_stderr(message):
     """Default error sink for commands."""
@@ -142,8 +146,8 @@ def build_parser(parser_class=argparse.ArgumentParser):
 
     board = sub.add_parser("board", help="wrap roboparty_example scripts on the RDK")
     board_sub = board.add_subparsers(dest="board_command", required=True)
-    for name in ("motors", "imu", "set-zero"):
-        board_sub.add_parser(name).add_argument("extra", nargs=argparse.REMAINDER)
+    for name in BOARD_PASSTHROUGH:
+        board_sub.add_parser(name, help="extra arguments are passed to the script")
     motion = board_sub.add_parser("motion", help="play an .npz motion file")
     motion.add_argument("--motion_file", required=True)
     motion.add_argument("--config_file", required=True)
@@ -159,6 +163,30 @@ def build_parser(parser_class=argparse.ArgumentParser):
     pair.add_argument("--force", action="store_true",
                       help="replace an existing pairing with a new app key")
     return parser
+
+
+def _split_board_arguments(argv):
+    """Split ``board <script> ...`` into the parsed head and the script's own tail.
+
+    argparse's REMAINDER stops at the first option-like token, so ``board imu
+    --rate 50`` would be rejected and a ``--`` separator would be handed to the
+    script. Splitting before parsing keeps the tail verbatim, in order.
+    """
+    tokens = list(argv)
+    for index in range(len(tokens) - 1):
+        if tokens[index] == "board" and tokens[index + 1] in BOARD_PASSTHROUGH:
+            tail = tokens[index + 2:]
+            return tokens[:index + 2], (tail[1:] if tail[:1] == ["--"] else tail)
+    return tokens, None
+
+
+def parse_command(parser, argv):
+    """Parse one command line, keeping the board scripts' opaque arguments."""
+    head, extra = _split_board_arguments(argv)
+    args = parser.parse_args(head)
+    if extra is not None:
+        args.extra = extra
+    return args
 
 
 def _http_get(ctx, path):
@@ -484,7 +512,7 @@ def dispatch_text(session, text, out=None):
     if tokens[0] in ("clear", "exit", "quit"):
         return 0
     try:
-        args = build_parser(parser_class=_TuiParser).parse_args(tokens)
+        args = parse_command(build_parser(parser_class=_TuiParser), tokens)
     except SystemExit:
         # --help / --version inside the TUI would terminate the interactive loop.
         raise UsageError("command not available in interactive mode: {}".format(tokens[0]))

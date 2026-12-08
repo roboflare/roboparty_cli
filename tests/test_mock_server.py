@@ -92,6 +92,27 @@ def test_session_lease_stop_and_telemetry(machine):
     assert any(request["path"] == "/ws-json" for request in machine.ws_requests)
 
 
+def test_lease_expiry_is_pushed_and_the_session_takes_control_back(machine):
+    """N1 regression: the mock releases control like rp_server, and the client notices."""
+    machine.input_timeout_ms = 100
+    session = Session(config_for(machine)).open()
+    try:
+        assert session.acquire() is True
+        # Silence is not input: the mock announces the revocation itself.
+        wait_for(lambda: not session.leased)
+        notices = [message for message in list(session.messages.queue)
+                   if message.get("type") == "lease" and message.get("status") == "expired"]
+        assert notices and notices[0]["input_timeout_ms"] == 100
+
+        # A held key takes the lease back instead of being rejected forever.
+        assert session.acquire() is True
+        session.send_control("forward")
+        wait_for(lambda: any(message.get("type") == "control"
+                             for message in machine.messages))
+    finally:
+        session.close()
+
+
 def connect_without_proxy(url):
     """Open a websocket that bypasses any proxy, also on websockets < 14.
 
@@ -211,8 +232,8 @@ class ChunkSocket:
         return self.chunks.pop(0) if self.chunks else b""
 
 
-def test_decode_client_frame_handles_json_and_binary(fake_pb2):
-    _, envelope_module = fake_pb2
+def test_decode_client_frame_handles_json_and_binary(proto_bindings):
+    _, envelope_module = proto_bindings
     assert mock_server.decode_client_frame(b'{"type":"heartbeat"}') == {"type": "heartbeat"}
 
     control = envelope_module.Envelope()
@@ -257,16 +278,14 @@ def test_decode_client_frame_handles_json_and_binary(fake_pb2):
     decoded = mock_server.decode_client_frame(query.SerializeToString())
     assert decoded["type"] == "query" and "axes" not in decoded
 
-    empty = envelope_module.Envelope()
-    empty.WhichOneof = lambda name: ""
-    assert mock_server.decode_client_frame(empty.SerializeToString()) is None
-    # Garbage that cannot be parsed as an Envelope is dropped.
+    # An empty envelope and garbage that cannot be parsed are both dropped.
+    assert mock_server.decode_client_frame(envelope_module.Envelope().SerializeToString()) is None
     assert mock_server.decode_client_frame(b"\x00\x01") is None
 
 
 def test_handle_frame_mirrors_the_lease_rules():
     machine = mock_server.MockRobot()
-    state = {"leased": False}
+    state = {"leased": False, "last_input": time.monotonic()}
 
     denied = mock_server.handle_frame(
         machine, state, {"type": "policy_command", "name": "walk", "action": 1})
@@ -282,6 +301,7 @@ def test_handle_frame_mirrors_the_lease_rules():
 
     acquired = mock_server.handle_frame(machine, state, {"type": "lease.acquire"})
     assert acquired[0]["status"] == "acquired"
+    assert acquired[0]["ttl_ms"] == machine.lease_ttl_ms
     assert state["leased"] is True
 
     started = mock_server.handle_frame(
@@ -292,6 +312,18 @@ def test_handle_frame_mirrors_the_lease_rules():
     assert stopped[0]["state"] == "STOPPED"
     assert mock_server.handle_frame(machine, state, {"type": "reset"}) == [
         {"type": "reset_response", "status": "ok"}]
+
+    # A paired app key has no admin scope, so `reset` can be refused.
+    machine.forbid_admin = True
+    assert mock_server.handle_frame(machine, state, {"type": "reset"}) == [
+        {"type": "error", "code": "FORBIDDEN", "message": "admin scope required"}]
+    machine.forbid_admin = False
+
+    # Input frames are accepted silently from the holder, and they refresh the
+    # input timeout that keeps the lease.
+    state["last_input"] = 0.0
+    assert mock_server.handle_frame(machine, state, {"type": "control"}) == []
+    assert state["last_input"] > 0.0
 
     # stop is short-circuited before the lease check.
     assert mock_server.handle_frame(
@@ -310,8 +342,35 @@ def test_handle_frame_mirrors_the_lease_rules():
         machine, state, {"type": "policy_command", "name": "walk", "action": 1})[0][
         "code"] == "LEASE_REQUIRED"
 
-    # Fire-and-forget frames produce no reply.
-    assert mock_server.handle_frame(machine, state, {"type": "control"}) == []
+    # Input from a session that does not own control is rejected, not ignored.
+    assert mock_server.handle_frame(machine, state, {"type": "control"})[0][
+        "code"] == "LEASE_REQUIRED"
+    assert mock_server.handle_frame(machine, state, {"type": "button"})[0][
+        "code"] == "LEASE_REQUIRED"
+
+    # Unrelated fire-and-forget frames still produce no reply.
+    assert mock_server.handle_frame(machine, state, {"type": "telemetry"}) == []
+
+
+def test_lease_expired_matches_the_server_input_timeout():
+    machine = mock_server.MockRobot()
+    state = {"leased": False, "last_input": 0.0}
+    assert mock_server.lease_expired(machine, state, now=10.0) == []
+    assert state["leased"] is False
+
+    state["leased"] = True
+    state["last_input"] = 10.0
+    assert mock_server.lease_expired(machine, state, now=10.0 + 0.1) == []
+    notice = mock_server.lease_expired(machine, state, now=10.0 + 0.6)
+    assert notice == [{
+        "type": "lease",
+        "status": "expired",
+        "ttl_ms": machine.lease_ttl_ms,
+        "input_timeout_ms": machine.input_timeout_ms,
+    }]
+    assert state["leased"] is False
+    # The notice is announced once; the mock exercises it from its reader loop.
+    assert mock_server.lease_expired(machine, state, now=10.0 + 1.0) == []
 
 
 def test_read_request_handles_empty_and_split_bodies():

@@ -67,8 +67,12 @@ jobs:
         run: |
           python -m pip install --no-deps proto-dist/*.whl
           python -m pip install "protobuf>=4.21,<5"
-      - name: Run proto contract and proto e2e tests
-        run: python -m pytest -q -m proto
+      # The whole suite, not just `-m proto`: with the bindings installed the
+      # shared fixtures hand the tests the real roboparty.v1 modules, and the
+      # coverage gate has to hold in that combination too. Without the bindings
+      # the `coverage` job above covers the opposite half.
+      - name: Run the whole suite against the authoritative bindings
+        run: python -m pytest -q --cov --cov-report=term-missing
 
   lint:
     name: lint

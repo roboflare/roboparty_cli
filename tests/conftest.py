@@ -93,7 +93,11 @@ class Message:
         return "fake-proto:{}".format(key).encode()
 
     def ParseFromString(self, raw):
-        key = int(bytes(raw).split(b":", 1)[1])
+        raw = bytes(raw)
+        if not raw:
+            # An empty body parses into an empty message, exactly like protobuf.
+            return
+        key = int(raw.split(b":", 1)[1])
         self.__dict__.update(_WIRE[key].__dict__)
 
 
@@ -209,8 +213,21 @@ class PolicyCommand:
 
 
 @pytest.fixture
-def fake_pb2(monkeypatch):
-    """Install minimal stand-ins for roboparty.v1's generated protobuf modules."""
+def proto_bindings(monkeypatch):
+    """Return ``(commands_pb2, envelope_pb2)`` for the protobuf paths under test.
+
+    The authoritative ``roboparty.v1`` modules win whenever they are installed,
+    so every assertion below checks the real schema; the registry-backed doubles
+    (``Envelope`` and friends) are installed only when the bindings are missing,
+    which keeps the JSON-only coverage job able to reach the protobuf code.
+    """
+    try:
+        from roboparty.v1 import commands_pb2, envelope_pb2
+    except ImportError:
+        pass
+    else:
+        return commands_pb2, envelope_pb2
+
     commands = types.ModuleType("roboparty.v1.commands_pb2")
     for name in ("Axis", "Button", "ButtonState", "PolicyCommand"):
         setattr(commands, name, globals()[name])
@@ -234,9 +251,9 @@ def fake_pb2(monkeypatch):
     return commands, envelope
 
 
-def envelope_for(body):
-    """Create a fake envelope with one response body selected."""
-    envelope = Envelope()
+def envelope_for(body, envelope_module):
+    """Create an envelope of the given module with one response body selected."""
+    envelope = envelope_module.Envelope()
     getattr(envelope, body)
     return envelope
 
