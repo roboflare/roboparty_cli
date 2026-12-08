@@ -410,6 +410,8 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 | `dpkg-buildpackage -us -uc -b` | 构建 Debian `all` 包。 |
 | `roboparty --help` | 打印完整命令表面。 |
 
+`python3 -m build` 会自行准备构建依赖；`--no-isolation` 复用解释器里的 setuptools 与 wheel，因此仅当两者为 setuptools 77 及以上时可用（更旧的版本不认 PEP 639 的 `license` 元数据）。
+
 ### 端到端测试
 
 | 命令 | 效果 |

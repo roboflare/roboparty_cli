@@ -361,7 +361,7 @@ def test_board_command_error_paths(monkeypatch, tmp_path):
     (["board", "imu", "--rate", "50"], ["--rate", "50"]),
     (["board", "imu", "details", "--rate", "50"], ["details", "--rate", "50"]),
     (["board", "imu", "--", "--rate", "50"], ["--rate", "50"]),
-    (["board", "set-zero", "--", "-v"], ["-v"]),
+    (["board", "set-zero", "--", "--debug"], ["--debug"]),
 ])
 def test_board_passthrough_arguments_are_split_before_parsing(tokens, expected):
     args = commands.parse_command(commands.build_parser(), tokens)

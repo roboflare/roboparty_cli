@@ -46,7 +46,7 @@ def test_config_env_fallback_and_insecure_local_scope(monkeypatch):
     monkeypatch.setenv("ROBOPARTY_TLS_PIN", "SHA256:AA:BB")
     config = Config.from_args(Namespace(
         host=None, port=None, token=None, tls_pin=None, ca_cert=None, transport=None,
-        timeout=None, json_output=False, verbose=False, insecure_local=False,
+        timeout=None, json_output=False, insecure_local=False,
         device_id=None, sample_dir=None,
     ))
     assert config.token == "env-token"
@@ -63,7 +63,7 @@ def test_config_falls_back_to_the_stored_tls_pin(tmp_path):
     pair_file = tmp_path / "paired.json"
     args = Namespace(
         host="192.0.2.10", port=9443, token=None, tls_pin=None, ca_cert=None,
-        transport=None, timeout=None, json_output=False, verbose=False,
+        transport=None, timeout=None, json_output=False,
         insecure_local=False, device_id=None, sample_dir=None,
         pair_file=str(pair_file),
     )
@@ -111,7 +111,7 @@ def test_pair_parser_wires_pair_file_and_subcommand_options(monkeypatch):
 def test_config_rejects_bad_values_and_exposes_headers(monkeypatch):
     args = Namespace(
         host=None, port=None, token=None, tls_pin=None, ca_cert=None, transport=None,
-        timeout=None, json_output=False, verbose=False, insecure_local=False,
+        timeout=None, json_output=False, insecure_local=False,
         device_id=None, sample_dir=None,
     )
     with pytest.raises(UsageError, match="invalid port"):

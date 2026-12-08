@@ -39,7 +39,6 @@ class Config:
     transport: str = "json"
     timeout: float = 5.0
     json_output: bool = False
-    verbose: bool = False
     insecure_local: bool = False
     device_id: str = "roboparty-cli"
     sample_dir: str = DEFAULT_SAMPLE_DIR
@@ -74,7 +73,6 @@ class Config:
             transport=transport,
             timeout=float(getattr(args, "timeout", None) or 5.0),
             json_output=bool(getattr(args, "json_output", False)),
-            verbose=bool(getattr(args, "verbose", False)),
             insecure_local=bool(getattr(args, "insecure_local", False)) or _env_bool("ROBOPARTY_INSECURE_LOCAL"),
             device_id=str(getattr(args, "device_id", None) or env.get("ROBOPARTY_DEVICE_ID", "roboparty-cli")),
             sample_dir=str(getattr(args, "sample_dir", None) or env.get("ROBOPARTY_SAMPLE_DIR", DEFAULT_SAMPLE_DIR)),

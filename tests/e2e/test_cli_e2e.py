@@ -28,9 +28,9 @@ def test_board_non_motion_scripts_forward_extra_arguments(robot, tmp_path,
     path = tmp_path / script
     path.write_text("import sys\nprint('ARGV:' + ' '.join(sys.argv[1:]))\n", encoding="utf-8")
     result = run_cli(robot, "--sample-dir", str(tmp_path), "board", board_command,
-                     "--rate", "50", "--verbose")
+                     "--rate", "50", "--debug")
     assert result.returncode == 0, result.stderr
-    assert "ARGV:--rate 50 --verbose" in result.stdout
+    assert "ARGV:--rate 50 --debug" in result.stdout
 
 
 def test_reset_over_json_transport_requires_the_proto_transport(robot):

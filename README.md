@@ -410,6 +410,8 @@ The SSL context keeps `check_hostname=True` and `CERT_REQUIRED`; `--ca-cert` add
 | `dpkg-buildpackage -us -uc -b` | Build the Debian `all` package. |
 | `roboparty --help` | Print the full command surface. |
 
+`python3 -m build` provisions its own build requirements; `--no-isolation` reuses the interpreter's setuptools and wheel, so run it only when those are at least setuptools 77 (the PEP 639 `license` metadata is rejected by older versions).
+
 ### E2E tests
 
 | Command | Effect |

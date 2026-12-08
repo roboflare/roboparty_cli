@@ -107,7 +107,6 @@ def build_parser(parser_class=argparse.ArgumentParser):
     parser.add_argument("--sample-dir", help="directory containing roboparty_example scripts")
     parser.add_argument("--pair-file",
                         help="paired app credentials (default ~/.config/roboparty/paired.json)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="verbose diagnostics")
     sub = parser.add_subparsers(dest="command")
 
     for name in ("health", "identity", "status", "sysinfo"):

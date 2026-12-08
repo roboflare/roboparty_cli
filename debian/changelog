@@ -21,6 +21,8 @@ roboparty-cli (0.6.1-1) unstable; urgency=medium
   * `board motors|imu|set-zero` forwards its trailing arguments verbatim again:
     argparse's `REMAINDER` rejected a leading flag (`board imu --rate 50` failed
     with "unrecognized arguments") and handed a `--` separator to the script.
+  * The `-v/--verbose` flag is gone. It was parsed into `Config.verbose` but no
+    code ever read it, so it promised diagnostics that never appeared.
   * The bundled mock now models the lease lifecycle: input frames are only
     accepted from the lease holder, ownership expires 500ms after the last one
     (heartbeats do not renew it), the TTL is the server's 3000ms, and the
