@@ -291,6 +291,69 @@ def test_damaged_credentials_fail_closed_and_forget_repairs(robot, tmp_path):
     assert "forgot pairing for 127.0.0.1:{}".format(robot.port) in forgot.stdout
     assert not pair_file.exists()
 
+    assert "no stored pairing" in run_cli(
+        robot, "pair", "--forget", token=None, pair_file=pair_file).stdout
+
     anonymous = run_cli(robot, "--json", "status", token=None, pair_file=pair_file)
     assert anonymous.returncode == 2
     assert "roboparty pair --uri" in anonymous.stderr
+
+
+def test_websocket_pin_mismatch_never_opens_a_socket(robot):
+    result = run_cli(robot, "lease", "acquire", pin="deadbeef")
+    assert result.returncode == 3
+    assert "TLS pin mismatch" in result.stderr
+    # The identity check runs first, so no WebSocket upgrade may be attempted.
+    assert any(request["path"] == "/identity" for request in robot.http_requests)
+    assert robot.ws_requests == []
+
+
+def test_server_errors_map_to_transport_exit_codes(robot):
+    robot.http_errors["/api/status"] = 503
+    result = run_cli(robot, "--json", "status")
+    assert result.returncode == 6
+    assert "HTTP 503" in result.stderr
+    # --json keeps stdout machine-readable even when the request fails.
+    assert result.stdout == ""
+
+
+def test_estop_blocks_the_next_movement(robot):
+    robot.stop_status = "stopped"
+    robot.lease_status = "stopped"
+    assert run_cli(robot, "estop").returncode == 0
+
+    refused = run_cli(robot, "move", "forward", "--duration", "0.1")
+    assert refused.returncode == 5
+    assert "CONTROL_STOPPED" in refused.stderr
+    assert "roboparty estop-clear" in refused.stderr
+    assert not any(message.get("type") == "control" for message in robot.messages)
+
+    # Clearing the latch restores movement.
+    robot.stop_status = "cleared"
+    robot.lease_status = "acquired"
+    assert run_cli(robot, "estop-clear").returncode == 0
+    moved = run_cli(robot, "move", "forward", "--duration", "0.1")
+    assert moved.returncode == 0, moved.stderr
+    assert json.loads(moved.stdout)["status"] == "moved"
+
+
+def test_telemetry_json_is_one_object_per_line(robot):
+    robot.telemetry = True
+    result = run_cli(robot, "--json", "telemetry", "--duration", "0.2",
+                     "--types", "battery,imu")
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    assert lines
+    messages = [json.loads(line) for line in lines]
+    assert {message["type"] for message in messages} == {"battery", "imu"}
+
+
+def test_board_motion_forwards_flags_to_the_script(robot, tmp_path):
+    script = tmp_path / "motion_player.py"
+    script.write_text("import sys\nprint('ARGV:' + ' '.join(sys.argv[1:]))\n", encoding="utf-8")
+    result = run_cli(robot, "--sample-dir", str(tmp_path), "board", "motion",
+                     "--motion_file", "walk.npz", "--config_file", "robot.yaml",
+                     "--speed", "0.5", "--usd2urdf")
+    assert result.returncode == 0, result.stderr
+    assert ("ARGV:--motion_file walk.npz --config_file robot.yaml "
+            "--speed 0.5 --usd2urdf") in result.stdout

@@ -197,11 +197,18 @@ class Session:
         if self.leased:
             return True
         self._send(self._lease_message("acquire"))
-        message = self.recv_until(self._is_lease, timeout=timeout)
+        try:
+            message = self.recv_until(self._is_lease, timeout=timeout)
+        except StoppedError:
+            # The lease frame itself reported CONTROL_STOPPED; latch it so the
+            # status bar and `lease status` show the stop before the error lands.
+            self.stop_latched = True
+            raise
         status = protocol.normalise_status(message.get("status"))
         if message.get("code") == "CONTROL_STOPPED" or status == "stopped":
             self.stop_latched = True
-            raise StoppedError("CONTROL_STOPPED: run 'estop-clear' before acquiring control")
+            raise StoppedError(
+                "CONTROL_STOPPED: run 'roboparty estop-clear' before acquiring control")
         if status not in ("acquired", "heartbeat", "released"):
             raise TransportError("unexpected lease response: {}".format(message))
         self.leased = True

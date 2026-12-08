@@ -333,5 +333,6 @@ def error_from_message(message):
         if status in ("busy", "control_busy"):
             return LeaseError("CONTROL_BUSY: another controller owns the robot")
         if status in ("stopped", "control_stopped"):
-            return StoppedError("CONTROL_STOPPED: clear the software stop latch before acquiring")
+            return StoppedError(
+                "CONTROL_STOPPED: run 'roboparty estop-clear' before acquiring control")
     return None

@@ -368,6 +368,15 @@ def test_lease_rejects_stopped_and_unexpected_status(monkeypatch):
         session.acquire()
     assert session.stop_latched is True
 
+    # The JSON gateway only sets the status: the latch must still be recorded
+    # so the status bar and `lease status` agree with the error.
+    bare = make_session(monkeypatch)
+    bare.transport.on_send = lease_responder(bare, status="stopped")
+    with pytest.raises(StoppedError, match="roboparty estop-clear"):
+        bare.acquire()
+    assert bare.stop_latched is True
+    assert bare.leased is False
+
     other = make_session(monkeypatch)
     other.transport.on_send = lease_responder(other, status="weird")
     with pytest.raises(TransportError, match="unexpected lease response"):

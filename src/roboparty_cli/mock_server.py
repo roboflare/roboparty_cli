@@ -52,6 +52,7 @@ class MockRobot:
         self.paired = {}
         self.pair_requests = []
         self.require_auth = False
+        self.http_errors = {}
 
     def identity(self):
         return {
@@ -266,10 +267,14 @@ def serve(host="127.0.0.1", port=0):
 
         document = http_body_for(machine, request.path)
         status = 200 if document is not None else 404
+        if request.path in machine.http_errors:
+            # Let a test inject a real HTTP failure without stubbing urllib.
+            status = machine.http_errors[request.path]
+            document = {"error": "injected failure"}
         body = json.dumps(document if document is not None else {"error": "not found"}).encode()
         return Response(
             status,
-            "OK" if status == 200 else "Not Found",
+            {200: "OK", 404: "Not Found"}.get(status, "Error"),
             Headers({"Content-Type": "application/json", "Content-Length": str(len(body))}),
             body,
         )
