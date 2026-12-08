@@ -349,21 +349,20 @@ class Session:
                     self._mark_unleased()
                     if status == "expired":
                         expired = message
+                elif status == "heartbeat":
                     continue
-                if status == "heartbeat":
-                    continue
-                if status != "acquired":
+                elif status != "acquired":
                     raise TransportError("unexpected lease response: {}".format(message))
-                break
-            self.leased = True
-            self.lease_requested = True
-            self.stop_latched = False
-            if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
-                self._stop_heartbeat.clear()
-                self._heartbeat_thread = threading.Thread(
-                    target=self._heartbeat_loop, name="roboparty-heartbeat", daemon=True)
-                self._heartbeat_thread.start()
-            return True
+                else:
+                    self.leased = True
+                    self.lease_requested = True
+                    self.stop_latched = False
+                    if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
+                        self._stop_heartbeat.clear()
+                        self._heartbeat_thread = threading.Thread(
+                            target=self._heartbeat_loop, name="roboparty-heartbeat", daemon=True)
+                        self._heartbeat_thread.start()
+                    return True
 
     @staticmethod
     def _raise_lease_timeout(expired):

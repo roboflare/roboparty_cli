@@ -490,6 +490,22 @@ def test_acquire_reports_a_revoked_lease_instead_of_a_transport_error(monkeypatc
     session.close()
 
 
+def test_acquire_survives_a_release_notice_that_arrives_after_the_request(monkeypatch):
+    """A revoked frame that is not an expiration cannot fail the acquire."""
+    session = quiet_session(monkeypatch)
+
+    def on_send(message, transport):
+        if message.get("type") == "lease.acquire":
+            session.messages.put({"type": "lease", "status": "released"})
+            session.messages.put({"type": "lease", "status": "acquired"})
+
+    session.transport.on_send = on_send
+    session.open()
+    assert session.acquire() is True
+    assert session.leased is True
+    session.close()
+
+
 def test_lease_timeout_message_names_the_server_input_timeout():
     with pytest.raises(TimeoutError):
         session_module.Session._raise_lease_timeout(None)
