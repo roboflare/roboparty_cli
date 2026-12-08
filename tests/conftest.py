@@ -1,0 +1,231 @@
+"""Shared test doubles: no real robot, network or protobuf wheel is required."""
+
+import sys
+import types
+
+import pytest
+
+_WIRE = {}
+
+
+class EnumValue:
+    def __init__(self, name):
+        self.name = name
+
+
+class EnumType:
+    def __init__(self, names):
+        self.values_by_number = {
+            number: EnumValue(name) for number, name in names.items()
+        }
+
+
+class FieldDescriptor:
+    def __init__(self, enum_type=None):
+        self.enum_type = enum_type
+
+
+class MessageDescriptor:
+    def __init__(self, fields=None):
+        self.fields_by_name = fields or {}
+
+
+class Repeated:
+    def __init__(self):
+        self.items = []
+
+    def add(self, **values):
+        item = Message(**values)
+        self.items.append(item)
+        return item
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        return self.items[index]
+
+
+class Message:
+    SUBMESSAGES = {
+        "header", "control", "button", "lease_command", "stop", "policy_command",
+        "query", "reset", "skill_action", "error", "lease_response", "stop_ack",
+        "button_ack", "conn", "policy_response", "battery", "imu", "motors",
+    }
+    REPEATED = {"axes", "buttons", "motors"}
+
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+    def __getattr__(self, name):
+        if name in self.REPEATED:
+            value = Repeated()
+        elif name in self.SUBMESSAGES:
+            value = Message()
+        else:
+            raise AttributeError(name)
+        setattr(self, name, value)
+        return value
+
+    def SerializeToString(self):
+        # Test-only wire format: bytes are handles into a registry of test objects.
+        key = len(_WIRE)
+        _WIRE[key] = self
+        return "fake-proto:{}".format(key).encode()
+
+    def ParseFromString(self, raw):
+        key = int(bytes(raw).split(b":", 1)[1])
+        self.__dict__.update(_WIRE[key].__dict__)
+
+
+class LeaseResponse(Message):
+    DESCRIPTOR = MessageDescriptor({
+        "status": FieldDescriptor(EnumType({1: "ACQUIRED", 2: "BUSY", 3: "STOPPED"})),
+    })
+
+
+class StopAck(Message):
+    DESCRIPTOR = MessageDescriptor({
+        "state": FieldDescriptor(EnumType({1: "STOPPED", 2: "IDLE"})),
+    })
+
+
+class PolicyResponse(Message):
+    DESCRIPTOR = MessageDescriptor({
+        "state": FieldDescriptor(EnumType({1: "RUNNING", 2: "STOPPED"})),
+    })
+
+
+class Envelope(Message):
+    ONEOFS = {
+        "error", "lease_response", "stop_ack", "button_ack", "conn",
+        "policy_response", "battery", "imu", "motors", "control", "button",
+        "lease_command", "stop", "policy_command", "query", "reset", "skill_action",
+    }
+    RESPONSES = {
+        "lease_response": LeaseResponse,
+        "stop_ack": StopAck,
+        "policy_response": PolicyResponse,
+    }
+    DEFAULTS = {
+        "error": {"code": "", "message": ""},
+        "lease_response": {"status": 0, "request_id": "", "ttl_ms": 0, "message": ""},
+        "stop_ack": {"status": "", "request_id": "", "state": 0,
+                     "confirmed": False, "reason": ""},
+        "button_ack": {"id": 0, "status": ""},
+        "conn": {"connected": False, "hardware_ok": False, "protocol_version": 0,
+                 "features": []},
+        "policy_response": {"name": "", "state": 0, "message": ""},
+        "battery": {"voltage": 0.0, "current": 0.0, "soc": 0, "temp": 0.0},
+        "imu": {"w": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "gx": 0.0, "gy": 0.0,
+                "gz": 0.0, "ax": 0.0, "ay": 0.0, "az": 0.0, "temperature": 0.0},
+    }
+
+    def __getattr__(self, name):
+        defaults = self.DEFAULTS.get(name, {})
+        if name == "header":
+            value = Message(timestamp_ms=0, sequence=0, device_id="")
+        elif name in self.RESPONSES:
+            value = self.RESPONSES[name](**defaults)
+        elif name in self.ONEOFS:
+            value = Message(**defaults)
+        else:
+            raise AttributeError(name)
+        setattr(self, name, value)
+        if name in self.ONEOFS:
+            self._body = name
+        return value
+
+    def WhichOneof(self, name):
+        assert name == "body"
+        return getattr(self, "_body", "")
+
+
+class Axis:
+    AXIS_LX = 1
+    AXIS_LY = 2
+    AXIS_RX = 3
+    AXIS_RY = 4
+    AXIS_LT = 5
+    AXIS_RT = 6
+
+
+class Button:
+    BUTTON_A = 1
+    BUTTON_B = 2
+    BUTTON_X = 3
+    BUTTON_Y = 4
+    BUTTON_LB = 5
+    BUTTON_RB = 6
+    BUTTON_LTB = 7
+    BUTTON_RTB = 8
+    BUTTON_LS = 9
+    BUTTON_RS = 10
+    BUTTON_DU = 11
+    BUTTON_DD = 12
+    BUTTON_DL = 13
+    BUTTON_DR = 14
+    BUTTON_START = 15
+    BUTTON_SELECT = 16
+    BUTTON_MODE = 17
+
+
+class ButtonState:
+    BUTTON_STATE_UP = 0
+    BUTTON_STATE_DOWN = 1
+
+
+class LeaseCommand:
+    ACTION_ACQUIRE = 1
+    ACTION_RELEASE = 2
+    ACTION_HEARTBEAT = 3
+    ACTION_STOP = 4
+    ACTION_CLEAR_STOP = 5
+
+
+class PolicyCommand:
+    ACTION_START = 1
+    ACTION_STOP = 2
+
+
+class Query:
+    WHAT_CONN = 1
+    WHAT_SYSINFO = 2
+    WHAT_POLICY = 3
+    WHAT_ERRORS = 4
+
+
+@pytest.fixture
+def fake_pb2(monkeypatch):
+    """Install minimal stand-ins for roboparty.v1's generated protobuf modules."""
+    commands = types.ModuleType("roboparty.v1.commands_pb2")
+    for name in ("Axis", "Button", "ButtonState", "LeaseCommand", "PolicyCommand", "Query"):
+        setattr(commands, name, globals()[name])
+
+    envelope = types.ModuleType("roboparty.v1.envelope_pb2")
+    envelope.Envelope = Envelope
+
+    root = types.ModuleType("roboparty")
+    package = types.ModuleType("roboparty.v1")
+    package.__path__ = []
+    package.commands_pb2 = commands
+    package.envelope_pb2 = envelope
+    root.v1 = package
+    for name, module in (
+        ("roboparty", root),
+        ("roboparty.v1", package),
+        ("roboparty.v1.commands_pb2", commands),
+        ("roboparty.v1.envelope_pb2", envelope),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return commands, envelope
+
+
+def envelope_for(body):
+    """Create a fake envelope with one response body selected."""
+    envelope = Envelope()
+    getattr(envelope, body)
+    return envelope

@@ -14,7 +14,7 @@ dependencies = ["websockets>=10"]
 
 [project.optional-dependencies]
 proto = ["roboparty-proto>=1.0.0"]
-test = ["pytest>=7"]
+test = ["pytest>=7", "pytest-cov>=4"]
 
 [project.scripts]
 roboparty = "roboparty_cli.cli:main"
@@ -25,3 +25,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["roboparty_cli"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true

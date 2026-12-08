@@ -1,14 +1,21 @@
-import queue
+import threading
+import time
 
-from roboparty_cli.config import Config
+import pytest
+
 from roboparty_cli import session as session_module
+from roboparty_cli.config import Config
+from roboparty_cli.errors import LeaseError, ProtoDependencyError, StoppedError, TransportError
 
 
 class FakeTransport:
     def __init__(self, config, verify_identity=True):
+        self.config = config
         self.sent = []
-        self.responses = queue.Queue()
         self.closed = False
+        self.recv_outcomes = iter([TransportError("receiver closed")])
+        self.on_send = None
+        self.send_error = None
 
     def connect(self):
         return self
@@ -16,39 +23,319 @@ class FakeTransport:
     def next_sequence(self):
         return len(self.sent) + 1
 
-    def send_json(self, message):
+    def _record(self, message):
         self.sent.append(message)
-        if message["type"] == "lease.acquire":
-            self.responses.put({"type": "lease", "status": "acquired"})
-        elif message["type"] == "lease.release":
-            self.responses.put({"type": "lease", "status": "released"})
+        if self.send_error:
+            raise self.send_error
+        if self.on_send:
+            self.on_send(message, self)
+
+    def send_json(self, message):
+        self._record(message)
 
     def send_bytes(self, message):
-        self.sent.append(message)
+        self._record({"binary": message})
 
     def recv(self, timeout=None):
-        try:
-            return self.responses.get(timeout=0.2 if timeout is None else timeout)
-        except queue.Empty:
-            raise TimeoutError
+        outcome = next(self.recv_outcomes, TimeoutError)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
     def close(self):
         self.closed = True
 
 
-def test_session_lease_control_button_and_release(monkeypatch):
+def wait_for(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("condition was not met in time")
+
+
+def make_session(monkeypatch, config=None):
     monkeypatch.setattr(session_module, "Transport", FakeTransport)
-    session = session_module.Session(Config()).open()
-    session.acquire()
+    monkeypatch.setattr(session_module, "HEARTBEAT_INTERVAL", 0.01)
+    monkeypatch.setattr(session_module, "INPUT_INTERVAL", 0.001)
+    return session_module.Session(config or Config())
+
+
+def lease_responder(session, status="acquired", code=None):
+    def on_send(message, transport):
+        if message.get("type") == "lease.acquire":
+            response = {"type": "lease", "status": status}
+            if code:
+                response["code"] = code
+            session.messages.put(response)
+        elif message.get("type") == "lease.release":
+            session.messages.put({"type": "lease", "status": "released"})
+    return on_send
+
+
+def action_responder(session, status="ok", reason="", proto_response=None):
+    def on_send(message, transport):
+        lease_responder(session)(message, transport)
+        if message.get("type") == "stop":
+            session.messages.put({"type": "stop", "request_id": "fixed",
+                                  "status": status, "reason": reason})
+        elif "binary" in message:
+            response = proto_response or "stop_ack"
+            payload = {"type": response, "request_id": "fixed", "status": status, "reason": reason}
+            if response == "policy_response":
+                payload = {"type": "policy_response", "name": "follow", "state": "RUNNING"}
+            elif response == "reset_response":
+                payload = {"type": "reset_response", "status": "ok"}
+            session.messages.put(payload)
+    return on_send
+
+
+def test_open_close_and_context_manager(monkeypatch):
+    session = make_session(monkeypatch)
+    session._closed = True
+    with pytest.raises(TransportError, match="session is closed"):
+        session.open()
+
+    with make_session(monkeypatch) as opened:
+        assert opened.transport.closed is False
+    assert opened.transport.closed is True
+    opened.close()
+
+
+def test_close_releases_lease_and_swallows_errors(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session)
+    session.open(acquire=True)
     assert session.leased is True
-    session.send_control("forward")
-    session.press_button("x", hold=0)
-    session.release(wait=False)
-    assert session.leased is False
-    types = [message.get("type") if isinstance(message, dict) else "binary"
-             for message in session.transport.sent]
-    assert types.count("lease.acquire") == 1
-    assert "control" in types
-    assert types.count("lease.release") == 1
     session.close()
     assert session.transport.closed is True
+
+    broken = make_session(monkeypatch)
+    broken.leased = True
+    broken.transport.send_error = OSError("cannot send")
+    broken.close()
+
+
+def test_receive_loop_handles_timeouts_telemetry_and_errors(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.recv_outcomes = iter([
+        TimeoutError(),
+        None,
+        {"type": "battery", "timestamp": 1},
+        {"type": "error", "code": "BOOM", "message": "bad"},
+        TransportError("receiver closed"),
+    ])
+    session.open()
+    wait_for(lambda: session.last_error == "receiver closed")
+    assert session.telemetry_snapshot()["battery"]["timestamp"] == 1
+    assert any(message.get("type") == "error" for message in session.messages.queue)
+    wait_for(lambda: not session._receive_thread.is_alive())
+    session.close()
+
+
+def test_receive_loop_stops_when_session_is_closed(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.recv = lambda timeout=None: time.sleep(0.01)
+    session.open()
+    session._closed = True
+    session._receive_thread.join(timeout=0.5)
+    assert not session._receive_thread.is_alive()
+
+
+def test_jog_thread_reuse_and_idle_loop(monkeypatch):
+    session = make_session(monkeypatch)
+    session.open()
+    session.start_jog("forward")
+    thread = session._jog_thread
+    session.start_jog("forward")
+    assert session._jog_thread is thread
+    session.stop_jog()
+    thread.join(timeout=0.5)
+
+    idle = make_session(monkeypatch)
+    idle.open()
+    idle._jog_stop.wait = lambda timeout: idle._jog_stop.set()
+    worker = threading.Thread(target=idle._jog_loop)
+    worker.start()
+    worker.join(timeout=0.5)
+    assert not worker.is_alive()
+    idle.close()
+
+
+def test_recv_until_deadline_requeues_skipped_messages(monkeypatch):
+    session = make_session(monkeypatch)
+    session.open()
+    skipped = {"type": "heartbeat"}
+    session.messages.put(skipped)
+    clocks = iter([0.0, 0.0, 2.0])
+    with monkeypatch.context() as patch:
+        patch.setattr(session_module.time, "monotonic", lambda: next(clocks, 2.0))
+        with pytest.raises(TimeoutError):
+            session.recv_until(lambda message: False, timeout=1.0)
+    assert session.messages.get_nowait() == skipped
+    session.close()
+
+
+def test_recv_and_recv_until_handle_timeouts_and_errors(monkeypatch):
+    session = make_session(monkeypatch, Config(timeout=0.01))
+    session.open()
+    with pytest.raises(TimeoutError):
+        session.recv()
+    with pytest.raises(TimeoutError):
+        session.recv_until(lambda message: True, timeout=0.01)
+
+    unmatched = {"type": "heartbeat"}
+    session.messages.put(unmatched)
+    with pytest.raises(TimeoutError):
+        session.recv_until(lambda message: False, timeout=0.01)
+    assert session.messages.get_nowait() == unmatched
+
+    failing = {"type": "error", "code": "CONTROL_BUSY", "message": "busy"}
+    session.messages.put(failing)
+    with pytest.raises(LeaseError):
+        session.recv_until(lambda message: True, timeout=0.01)
+    assert session.messages.get_nowait() == failing
+
+    wanted = {"type": "stop", "status": "ok"}
+    session.messages.put(wanted)
+    assert session.recv_until(lambda message: message["type"] == "stop", timeout=0.01) == wanted
+    assert session.telemetry_snapshot() == {}
+    session.close()
+
+
+def test_lease_acquire_release_and_heartbeat_failure(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session)
+    session.open(acquire=True)
+    assert session.leased is True
+    assert session.acquire() is True
+
+    session.release(wait=True)
+    assert session.leased is False
+    assert session.release() is True
+
+    session.acquire()
+    session.transport.on_send = None
+
+    def no_response(*args, **kwargs):
+        raise TransportError("no response")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "recv_until", no_response)
+        session.release(wait=True)
+    assert session.leased is False
+
+    session.transport.on_send = lease_responder(session)
+    session.acquire()
+    session.close()
+
+
+def test_heartbeat_failure_is_recorded(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session)
+    session.open(acquire=True)
+    session.transport.send_error = OSError("heartbeat failed")
+    wait_for(lambda: session.last_error and "heartbeat failed" in session.last_error)
+    session.close()
+
+
+def test_lease_rejects_stopped_and_unexpected_status(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session, status="acquired", code="CONTROL_STOPPED")
+    with pytest.raises(StoppedError):
+        session.acquire()
+    assert session.stop_latched is True
+
+    other = make_session(monkeypatch)
+    other.transport.on_send = lease_responder(other, status="weird")
+    with pytest.raises(TransportError, match="unexpected lease response"):
+        other.acquire()
+
+
+def test_control_button_and_proto_paths(monkeypatch, fake_pb2):
+    session = make_session(monkeypatch)
+    session.open()
+    session.send_control("forward", 0.5, buttons={"x": True})
+    session.press_button("a", hold=0)
+    assert session.transport.sent[0]["right_stick_y"] == -0.5
+    assert session.transport.sent[1]["btn_a"] is True
+    assert session.transport.sent[2]["btn_a"] is False
+    with pytest.raises(ValueError):
+        session.press_button("nope")
+
+    proto = make_session(monkeypatch, Config(transport="proto"))
+    proto.open()
+    proto.send_control("back")
+    proto.press_button("b", hold=0)
+    assert all("binary" in message for message in proto.transport.sent)
+    session.close()
+    proto.close()
+
+
+def test_jog_and_move_paths(monkeypatch):
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session)
+    session.open()
+    with pytest.raises(ValueError):
+        session.move("forward", 0)
+    with pytest.raises(ValueError):
+        session.start_jog("diagonal")
+
+    session.move("forward", 0.01, speed=0.5)
+    wait_for(lambda: session._jog_thread is not None and not session._jog_thread.is_alive())
+    controls = [message for message in session.transport.sent if message.get("type") == "control"]
+    assert controls and controls[-1]["right_stick_y"] == 0.0
+
+    session.transport.send_error = OSError("send failed")
+    session.start_jog("left")
+    wait_for(lambda: session.last_error and "control failed" in session.last_error)
+    session.stop_jog()
+
+    session.transport.send_error = None
+    session.move("back", 0.001)
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "start_jog", lambda direction, speed=1.0: None)
+        session.move("forward", 0.001)
+    session.close()
+
+
+def test_stop_policy_reset_and_dispatch(monkeypatch, fake_pb2):
+    monkeypatch.setattr(session_module.secrets, "token_hex", lambda size: "fixed")
+    session = make_session(monkeypatch)
+    session.transport.on_send = lease_responder(session)
+    session.open(acquire=True)
+
+    session.transport.on_send = action_responder(session, status="stopped")
+    assert session.stop()["status"] == "stopped"
+    assert session.stop_latched is True and session.leased is False
+
+    session.transport.on_send = action_responder(session, status="failed", reason="hardware")
+    with pytest.raises(TransportError, match="STOP_FAILED"):
+        session.stop()
+
+    session.transport.on_send = action_responder(session, status="cleared")
+    assert session.clear_stop()["status"] == "cleared"
+    assert session.stop_latched is False
+
+    with pytest.raises(ProtoDependencyError):
+        session.policy("follow", "start")
+    with pytest.raises(ProtoDependencyError):
+        session.reset()
+
+    proto = make_session(monkeypatch, Config(transport="proto"))
+    proto.open()
+    proto.transport.on_send = action_responder(proto)
+    assert proto.stop()["status"] == "ok"
+    proto.transport.on_send = action_responder(proto, proto_response="policy_response")
+    assert proto.policy("follow", "start")["type"] == "policy_response"
+    proto.transport.on_send = action_responder(proto, proto_response="reset_response")
+    assert proto.reset()["status"] == "ok"
+
+    logged = []
+    session.output = logged.append
+    assert session.dispatch("help") == 0
+    assert any("commands:" in line for line in logged)
+
+    session.close()
+    proto.close()
