@@ -58,6 +58,28 @@ def test_config_env_fallback_and_insecure_local_scope(monkeypatch):
         _ = config.scheme
 
 
+def test_pair_parser_wires_pair_file_and_subcommand_options(monkeypatch):
+    parser = commands.build_parser()
+    args = parser.parse_args([
+        "--pair-file", "/tmp/cli.json", "pair",
+        "--uri", "roboparty://pair?data=x", "--device-name", "station", "--force",
+    ])
+    assert args.command == "pair"
+    assert args.pair_file == "/tmp/cli.json"
+    assert args.uri == "roboparty://pair?data=x"
+    assert args.device_name == "station"
+    assert args.force is True
+    assert args.forget is False
+    assert Config.from_args(args).pair_file == "/tmp/cli.json"
+
+    # Without --pair-file the environment supplies the path.
+    monkeypatch.setenv("ROBOPARTY_PAIR_FILE", "/tmp/env.json")
+    assert Config.from_args(parser.parse_args(["pair", "--forget"])).pair_file == "/tmp/env.json"
+    assert Config.from_args(parser.parse_args(["health"])).pair_file == "/tmp/env.json"
+    monkeypatch.delenv("ROBOPARTY_PAIR_FILE")
+    assert Config.from_args(parser.parse_args(["health"])).pair_file is None
+
+
 def test_config_rejects_bad_values_and_exposes_headers(monkeypatch):
     args = Namespace(
         host=None, port=None, token=None, tls_pin=None, ca_cert=None, transport=None,

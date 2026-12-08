@@ -2,10 +2,12 @@
 
 import base64
 import hashlib
+import http.server
 import io
 import json
 import os
 import stat
+import threading
 import time
 import urllib.error
 
@@ -440,3 +442,43 @@ def test_register_app_refuses_without_a_pin():
     with pytest.raises(AuthError, match="require --tls-pin"):
         pairing.register_app(Config(host="10.0.0.5", port=9443), payload,
                              generated.public_key_der_base64, "cli")
+
+
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    """Answers the first POST with 302; a second request would mean a bypass."""
+
+    requests = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        type(self).requests.append(self.path)
+        self.send_response(302)
+        self.send_header("Location", "https://192.0.2.1/pair/register")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def test_register_app_never_follows_a_redirect(monkeypatch):
+    """A 3xx must fail instead of replaying the code and key to another host."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+                 "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    RedirectHandler.requests = []
+    server = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = Config(host="127.0.0.1", port=server.server_address[1],
+                        insecure_local=True, identity={"ok": True})
+        key = pairing.generate_app_key()
+        with pytest.raises(AuthError, match="HTTP 302"):
+            pairing.register_app(config, stub_payload(), key.public_key_der_base64, "cli")
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+    assert RedirectHandler.requests == ["/pair/register"]

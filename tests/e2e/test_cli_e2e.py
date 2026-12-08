@@ -191,10 +191,23 @@ def test_pairing_unlocks_token_less_commands(robot, tmp_path):
     assert stat.S_IMODE(pair_file.stat().st_mode) == 0o600
     assert robot.pair_requests[-1]["code"] == "E2E123"
     assert robot.pair_requests[-1]["deviceName"] == "roboparty-cli"
+    # The store holds key material only: no pairing code, no signature, no JWT.
+    assert not {"code", "signature", "token"} & set(entry)
 
     again = run_cli(robot, "pair", "--uri", pairing_uri(robot), token=None, pair_file=pair_file)
     assert again.returncode == 2
     assert "already paired" in again.stderr
+
+    forced = run_cli(robot, "pair", "--uri", pairing_uri(robot), "--force",
+                     token=None, pair_file=pair_file)
+    assert forced.returncode == 0, forced.stderr
+    assert "robot replaced {}".format(entry["appKeyId"]) in forced.stdout
+    rotated = json.loads(pair_file.read_text(encoding="utf-8"))
+    assert list(rotated["robots"]) == [robot_file_key]
+    rotated_id = rotated["robots"][robot_file_key]["appKeyId"]
+    assert rotated_id != entry["appKeyId"]
+    assert rotated_id in robot.paired
+    assert "e2e-jwt" not in pair_file.read_text(encoding="utf-8")
 
     health = run_cli(robot, "health", token=None, pair_file=pair_file)
     assert health.returncode == 0, health.stderr
@@ -207,6 +220,14 @@ def test_pairing_unlocks_token_less_commands(robot, tmp_path):
     assert json.loads(status.stdout)["state"] == "idle"
     assert "e2e-jwt" not in status.stdout + status.stderr
     assert any(request["path"] == "/api/status" and request["authorization"] == "Bearer e2e-jwt"
+               for request in robot.http_requests)
+
+    # An explicit service token still wins over the paired key.
+    override = run_cli(robot, "--json", "--token", "service-token", "status",
+                       pair_file=pair_file)
+    assert override.returncode == 0, override.stderr
+    assert any(request["path"] == "/api/status"
+               and request["authorization"] == "Bearer service-token"
                for request in robot.http_requests)
 
     robot.messages.clear()
@@ -238,3 +259,38 @@ def test_pairing_rejects_a_uri_the_robot_did_not_sign(robot, tmp_path):
     assert result.returncode == 3
     assert "signature does not match" in result.stderr
     assert not (tmp_path / "paired.json").exists()
+
+
+def test_pairing_rejects_an_expired_uri_before_any_request(robot, tmp_path):
+    pair_file = tmp_path / "paired.json"
+    result = run_cli(robot, "pair", "--uri", pairing_uri(robot, expiresAt=1),
+                     token=None, pair_file=pair_file)
+    assert result.returncode == 3
+    assert "expired" in result.stderr
+    assert not pair_file.exists()
+    # Nothing was sent: the code never left the process.
+    assert robot.pair_requests == []
+
+
+def test_damaged_credentials_fail_closed_and_forget_repairs(robot, tmp_path):
+    pair_file = tmp_path / "paired.json"
+    pair_file.write_text("{not json", encoding="utf-8")
+
+    status = run_cli(robot, "--json", "status", token=None, pair_file=pair_file)
+    assert status.returncode == 3
+    assert "not a readable credential file" in status.stderr
+    assert "pair --forget" in status.stderr
+
+    # Public endpoints keep working: a broken store only blocks credentialed calls.
+    health = run_cli(robot, "health", token=None, pair_file=pair_file)
+    assert health.returncode == 0, health.stderr
+
+    # --pair-file is honoured as a global flag, not only through the env var.
+    forgot = run_cli(robot, "--pair-file", str(pair_file), "pair", "--forget", token=None)
+    assert forgot.returncode == 0, forgot.stderr
+    assert "forgot pairing for 127.0.0.1:{}".format(robot.port) in forgot.stdout
+    assert not pair_file.exists()
+
+    anonymous = run_cli(robot, "--json", "status", token=None, pair_file=pair_file)
+    assert anonymous.returncode == 2
+    assert "roboparty pair --uri" in anonymous.stderr

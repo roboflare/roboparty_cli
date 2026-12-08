@@ -346,7 +346,7 @@ def test_dispatch_text_and_unsupported_commands(monkeypatch):
     assert commands.dispatch_text(session, "help") == 0
     assert commands.dispatch_text(session, "clear") == 0
     assert commands.dispatch_text(session, "quit") == 0
-    assert any("commands:" in line for line in logged)
+    assert any("commands:" in line and "pair" in line for line in logged)
     assert commands.dispatch_text(session, "lease status") == 0
     assert ("acquire",) not in session.calls
 
@@ -463,3 +463,28 @@ def test_pair_json_output_and_force(monkeypatch, tmp_path):
     pair_stubs(monkeypatch)
     result, _ = dispatch(config, ["pair", "--uri", "roboparty://pair?data=x", "--force"])
     assert result == 0
+
+
+def test_pair_forget_clears_a_corrupt_store(tmp_path):
+    """A damaged credential file must be removable without hand-editing it."""
+    pair_file = tmp_path / "paired.json"
+    pair_file.write_text("{not json", encoding="utf-8")
+    result, output = dispatch(Config(pair_file=str(pair_file)), ["pair", "--forget"])
+    assert result == 0
+    assert output[0] == "forgot pairing for 127.0.0.1:9000"
+    assert not pair_file.exists()
+
+
+def test_pair_is_available_from_the_interactive_command_line(tmp_path):
+    config = Config(pair_file=str(tmp_path / "paired.json"))
+    commands.pairing.save_credentials(config, {"appKeyId": "appkey0000000001"})
+    logged = []
+    session = FakeSession(config)
+    session.output = logged.append
+
+    assert commands.dispatch_text(session, "pair --forget") == 0
+    assert any("forgot pairing" in line for line in logged)
+    assert commands.pairing.load_entry(config) is None
+
+    with pytest.raises(commands.UsageError, match="needs --uri"):
+        commands.dispatch_text(session, "pair")
