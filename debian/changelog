@@ -1,12 +1,5 @@
 roboparty-cli (0.7.0-1) unstable; urgency=medium
 
-  * Bump version to 0.7.0 across __init__.py, pyproject.toml and this
-    changelog.
-
- -- lemonjia <angersax@sina.com>  Tue, 08 Dec 2026 20:57:00 +0800
-
-roboparty-cli (0.6.1-1) unstable; urgency=medium
-
   * The TUI keeps moving after the server revokes control. rp_server releases
     the lease 500ms after the last control frame (`input_timeout_s`) and pushes
     `lease/expired`; the client used to ignore that frame, keep `leased = True`
@@ -39,8 +32,13 @@ roboparty-cli (0.6.1-1) unstable; urgency=medium
     whenever they are installed instead of shadowing them with a repository-local
     wire format, and CI runs the whole suite (with the coverage gate) under the
     real bindings, so `pytest --cov` reaches 100% either way.
+  * `scripts/check_readme_parity.py` compares whole blocks instead of counts:
+    heading levels and order, fenced block line counts and normalised commands,
+    table rows and columns, list item counts and indentation, blockquote
+    paragraphs and image count, so the English and Chinese READMEs cannot drift
+    apart.
 
- -- lemonjia <angersax@sina.com>  Tue, 08 Dec 2026 20:32:25 +0800
+ -- lemonjia <angersax@sina.com>  Tue, 08 Dec 2026 20:57:00 +0800
 
 roboparty-cli (0.6.0-1) unstable; urgency=medium
 
