@@ -19,7 +19,7 @@
 **Get started**
 
 - [✨ 特性](#-特性)
-- [🏗️ 架构](#-架构)
+- [🏗️ 架构](#️-架构)
 - [🧩 模块](#-模块)
 - [🚀 快速开始](#-快速开始)
 
@@ -35,7 +35,7 @@
 - [🐋 会话运行时](#-会话运行时)
 - [🌐 WebSocket 传输](#-websocket-传输)
 - [🧠 遥测缓冲与历史](#-遥测缓冲与历史)
-- [♻️ 所有权恢复](#-所有权恢复)
+- [♻️ 所有权恢复](#️-所有权恢复)
 - [🔌 roboparty.v1 兼容性](#-robopartyv1-兼容性)
 - [🤝 板端 SDK 桥接](#-板端-sdk-桥接)
 
@@ -46,7 +46,7 @@
 **Trust & governance**
 
 - [🔏 信任存储安全](#-信任存储安全)
-- [🛡️ 治理执行](#-治理执行)
+- [🛡️ 治理执行](#️-治理执行)
 - [📚 文档](#-文档)
 - [📝 许可证](#-许可证)
 - [🤝 工程约定](#-工程约定)
@@ -217,7 +217,7 @@ roboparty board set-zero
 
 CLI 是 `roboparty_rp_server` 的客户端；服务端必须已在机器人上运行（默认 `0.0.0.0:9000`）。配置通过环境变量和全局参数提供。
 
-### 1. Configure
+### 1. 配置
 
 将需要的变量导出到 shell 或服务单元：
 
@@ -240,7 +240,7 @@ export ROBOPARTY_TLS_PIN='<spki-sha256>'
 
 > 本 CLI 不读取 `.env` 文件；请在调用 shell 或服务 unit 中导出变量。
 
-### 2. Build
+### 2. 构建
 
 **方式 A — 可编辑安装：**
 
@@ -258,7 +258,7 @@ sudo dpkg -i ../roboparty-cli_*.deb
 
 > Debian 包为 `Architecture: all`，启动器安装在 `/usr/bin/roboparty`。
 
-### 3. Run
+### 3. 运行
 
 ```bash
 roboparty --version
@@ -279,7 +279,7 @@ roboparty --insecure-local --token dev move forward --duration 1
 
 > mock 只实现 JSON 传输；proto 冒烟仍需要真实的 `roboparty_rp_server` 与 `roboparty-proto`。
 
-### 4. Production deployment
+### 4. 生产部署
 
 ```bash
 export RP_SERVICE_TOKEN='<强随机服务 token，至少 32 字符>'
@@ -294,7 +294,7 @@ export ROBOPARTY_TRANSPORT='proto'
 
 > `estop` 成功只表示**软件**停止。接近机器人前请通过其它途径确认电机与物理急停状态。
 
-### 5. Client state & identity
+### 5. 客户端状态与身份
 
 `GET /identity` 每个 `Config` 只拉取一次并缓存，返回 `serial`、`model`、`machineId` 及 `spkiSha256` / `tlsSpkiSha256`。CLI 在 TLS 握手阶段把 pin 绑定到对端证书的 SPKI，并在打开任何 WebSocket 前额外比对 identity 字段。
 
@@ -304,17 +304,17 @@ roboparty identity --json
 
 > pin 不匹配会在任何控制帧发出前中止；非 loopback 缺少 pin 同样直接失败。
 
-### 6. TLS trust & local debug
+### 6. TLS 信任与本地调试
 
-#### Verifying the pin
+#### 校验 pin
 
 SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增加自签信任锚，不存在 trust-all 模式。配置了 pin 时，上下文会在握手后校验对端证书：对证书的 `subjectPublicKeyInfo` 取哈希，与 pin 不一致即以退出码 `3` 中止。`/identity` 字段比对只是附加一致性检查，不是权威依据。
 
-#### Local loopback debug
+#### 本地 loopback 调试
 
 `--insecure-local` 仅在 `host` 解析为 loopback 时降级为 `ws://` / `http://`，对任何远程地址都会被拒绝。
 
-### 7. Volumes
+### 7. 数据卷
 
 | 路径 | 用途 |
 |---|---|
@@ -322,7 +322,7 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 | `/etc/rp-server/auth/tls.crt` | 通过 `--ca-cert` 传入的典型 PEM 信任锚。 |
 | `~/.cache` *(无需)* | 本 CLI 不向磁盘写入 token 或遥测缓存。 |
 
-### 8. Intranet / air-gapped deployment
+### 8. 内网 / 离线部署
 
 - 将 wheel（`dist/*.whl`）或 `.deb` 拷贝进机器人，用 `pip install` 或 `dpkg -i` 安装。
 - protobuf 模式还需从 rp_server release 准备 `roboparty_proto-1.0.0-py3-none-any.whl`。
@@ -345,7 +345,7 @@ SSL 上下文保持 `check_hostname=True` 与 `CERT_REQUIRED`；`--ca-cert` 增�
 | `dpkg-buildpackage -us -uc -b` | 构建 Debian `all` 包。 |
 | `roboparty --help` | 打印完整命令表面。 |
 
-### E2E tests
+### 端到端测试
 
 | 命令 | 效果 |
 |---|---|
@@ -491,7 +491,7 @@ with Session(config).open(acquire=True) as session:
     session.move("forward", duration=1.0, speed=0.6)
 ```
 
-### Error handling & limits
+### 错误处理与限制
 
 ```python
 from roboparty_cli.errors import CliError, LeaseError, StoppedError

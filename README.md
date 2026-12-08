@@ -19,7 +19,7 @@
 **Get started**
 
 - [✨ Features](#-features)
-- [🏗️ Architecture](#-architecture)
+- [🏗️ Architecture](#️-architecture)
 - [🧩 Modules](#-modules)
 - [🚀 Quick start](#-quick-start)
 
@@ -35,7 +35,7 @@
 - [🐋 Session runtime](#-session-runtime)
 - [🌐 WebSocket transport](#-websocket-transport)
 - [🧠 Telemetry buffer & history](#-telemetry-buffer--history)
-- [♻️ Ownership recovery](#-ownership-recovery)
+- [♻️ Ownership recovery](#️-ownership-recovery)
 - [🔌 roboparty.v1 compatibility](#-robopartyv1-compatibility)
 - [🤝 Board SDK bridge](#-board-sdk-bridge)
 
@@ -46,7 +46,7 @@
 **Trust & governance**
 
 - [🔏 Trust store security](#-trust-store-security)
-- [🛡️ Governed execution](#-governed-execution)
+- [🛡️ Governed execution](#️-governed-execution)
 - [📚 Documentation](#-documentation)
 - [📝 License](#-license)
 - [🤝 Engineering conventions](#-engineering-conventions)
